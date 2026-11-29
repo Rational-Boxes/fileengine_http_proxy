@@ -29,6 +29,7 @@
 #include "integration_status.h"
 #include "service_claims.h"
 #include "sso_handoff.h"
+#include "user_revocation.h"
 #include "ticket_claims.h"
 #include "service_key_policy.h"
 #include "range_response.h"
@@ -353,6 +354,9 @@ private:
         // generation. Refresh re-checks both with ldap_manager.
         std::string service_key_id;
         std::string service_key_gen;
+        // The verified bearer's claims, set only on the bearer path. Refresh needs
+        // the old token's own tenant claim and iat for the revocation epoch.
+        Poco::JSON::Object::Ptr bearer_claims;
     };
 
     // All /v1 routes are authenticated, then dispatched by resource + method.
@@ -1915,12 +1919,19 @@ private:
             std::string activeTenant = claims->optValue<std::string>("tenant", std::string());
             std::string xt = req.get("X-Tenant", "");
             if (!xt.empty()) activeTenant = xt;
+            // Per-user revocation epoch (suspend contract, Phase 2 §2): the tenant
+            // asked about is the one this request ACTS in. Before the membership
+            // check — the token's roles map still names the tenant the suspension
+            // removed the person from, and the honest answer is "revoked", not
+            // "not a member".
+            if (!userEpochPermits(req, resp, claims, {activeTenant})) return false;
             // M3: the client cannot pick a tenant it is not a member of.
             if (!tokenTenantMember(claims, activeTenant)) {
                 forbidTenant(resp, activeTenant);
                 return false;
             }
             identityFromClaims(claims, activeTenant, out);
+            out.bearer_claims = claims;
             out.source_addr = clientIp(req);  // forwarded to the core for audit
             // Per-tenant 2FA enforcement on tenant switch (PROPOSAL §4.6): 2FA
             // enrollment is per-user, but the requirement to USE it is per-tenant.
@@ -2113,6 +2124,33 @@ private:
         sendJson(resp, HTTPResponse::HTTP_FORBIDDEN,
                  std::string("{\"error\":\"") + jsonEscape(reason) +
                  "\",\"code\":\"" + jsonEscape(code) + "\"}");
+    }
+
+    // 401 for a session ended by a suspension (the per-user revocation epoch).
+    // Named in the body so a client can tell it from a bad or expired token.
+    void sessionRevoked(HTTPServerRequest& req, HTTPServerResponse& resp) {
+        (void)req;
+        sendJson(resp, HTTPResponse::HTTP_UNAUTHORIZED,
+                 R"({"error":"session revoked","error_description":"session revoked"})");
+    }
+
+    // The epoch check for a verified token acting in each of `tenants`. Emits the
+    // 401 itself and returns false on refusal: `session revoked` when the epoch
+    // refused it, the generic 401 when the store could not answer (fail closed).
+    bool userEpochPermits(HTTPServerRequest& req, HTTPServerResponse& resp,
+                          const Poco::JSON::Object::Ptr& claims,
+                          const std::vector<std::string>& tenants) {
+        Revocation v = Revocation::Allowed;
+        if (user_revocation::claimsPermitted(*denylist_, claims, tenants, &v)) return true;
+        const std::string sub = claims->optValue<std::string>("sub", std::string());
+        webdav::debugLog("authenticate: refused a token by the revocation epoch for " + sub);
+        // Best-effort, like token_revoked_use: a token that must not be honoured
+        // is not honoured because the audit sink is busy.
+        audit_->emitAuth("token_revoked_use", "denied", sub,
+                         tenants.empty() ? std::string() : tenants.front(), clientIp(req));
+        if (v == Revocation::Revoked) sessionRevoked(req, resp);
+        else unauthorized(req, resp);
+        return false;
     }
 
     void unauthorized(HTTPServerRequest& req, HTTPServerResponse& resp) {
@@ -2635,6 +2673,13 @@ private:
             webdav::debugLog("ticket refused: its session was signed out (jti " + sid + ")");
             return false;
         }
+        // Suspended → the person's tickets die too. The ticket's own iat is the
+        // one placed against the epoch: it was minted from a session no earlier.
+        if (!user_revocation::claimsPermitted(
+                *denylist_, claims, {claims->optValue<std::string>("tenant", std::string())})) {
+            webdav::debugLog("ticket refused: its subject's sessions were revoked");
+            return false;
+        }
         identityFromClaims(claims, claims->optValue<std::string>("tenant", std::string()), out);
         out.source_addr = clientIp(req);
         if (claims->optValue<std::string>("typ", std::string()) == "playback") {
@@ -2731,6 +2776,16 @@ private:
         const std::string tenant = claims->optValue<std::string>("tenant", std::string());
         if (user.empty())
             return sendJson(resp, HTTPResponse::HTTP_UNAUTHORIZED, R"({"error":"invalid_grant"})");
+        // A hand-off code minted before a suspension must not redeem into a fresh
+        // session after it — the new session's iat would step past the epoch.
+        {
+            Revocation v = Revocation::Allowed;
+            if (!user_revocation::claimsPermitted(*denylist_, claims, {tenant}, &v))
+                return sendJson(resp, HTTPResponse::HTTP_UNAUTHORIZED,
+                                v == Revocation::Revoked
+                                    ? R"({"error":"invalid_grant","error_description":"session revoked"})"
+                                    : R"({"error":"invalid_grant","error_description":"revocation status unavailable"})");
+        }
         if (!audit_->emitAuth("sso_redeem", "ok", user, tenant, ip))
             return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE, R"({"error":"audit log unavailable"})");
 
@@ -3442,6 +3497,9 @@ private:
                              tenant, ip);
             return unauthorized(req, resp);
         }
+        // A challenge begun before a suspension must not complete into a session
+        // minted after it (whose iat would step past the epoch).
+        if (!userEpochPermits(req, resp, claims, {tenant})) return;
 
         if (action == "send") {
             bool sent = (vmethod == "email") && mfaEmailChallenge(user, tenant, ip);
@@ -3507,6 +3565,16 @@ private:
     // stops the very next refresh; an un-refreshed token expires within token_ttl.
     void refreshToken(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id) {
         const std::string ip = clientIp(req);
+        // Refresh is the one bearer path that MINTS, and a minted token's iat is
+        // past any epoch — so the old token must clear the epoch in its OWN tenant
+        // claim as well as the tenant it acts in (authenticate() checked only the
+        // latter). Otherwise X-Tenant: <another tenant> would launder a suspended
+        // session into a fresh one. Basic-authenticated refreshes carry no token.
+        if (id.bearer_claims &&
+            !userEpochPermits(req, resp, id.bearer_claims,
+                              {id.tenant, id.bearer_claims->optValue<std::string>("tenant",
+                                                                                 std::string())}))
+            return;
         if (!id.service_key_id.empty()) return refreshServiceKeyToken(req, resp, id);
         // The user must still exist and belong to at least one tenant. In this
         // directory model, deactivation = removal from the tenant's groups, so an
@@ -3522,6 +3590,10 @@ private:
         bool stillMember = false;
         for (const auto& t : tenants) if (t == activeTenant) { stillMember = true; break; }
         if (!stillMember) activeTenant = tenants.front();
+        // And the tenant the NEW token will be stamped with, when that fell back.
+        if (id.bearer_claims && activeTenant != id.tenant &&
+            !userEpochPermits(req, resp, id.bearer_claims, {activeTenant}))
+            return;
         // Fail-closed audit (B): never renew a session we cannot record (when
         // auditing is enabled).
         if (!audit_->emitAuth("token_refresh", "ok", id.user, activeTenant, ip)) {

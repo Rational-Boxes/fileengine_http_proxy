@@ -15,23 +15,51 @@
 
 #include "token_denylist.h"
 
+#include <cctype>
+#include <climits>
+
 #ifdef HTTPBRIDGE_HAS_HIREDIS
 #include <hiredis/hiredis.h>
 #endif
 
 namespace httpbridge {
 
+namespace {
+std::string lowerTrim(const std::string& s) {
+    std::size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    std::string out = s.substr(b, e - b);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+}  // namespace
+
+UserEpoch UserEpoch::fromValue(const std::string& raw) {
+    std::size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    const std::string v = raw.substr(b, e - b);
+    bool ok = !v.empty() && v.size() <= 18;
+    for (char c : v) if (!std::isdigit(static_cast<unsigned char>(c))) { ok = false; break; }
+    if (!ok) return present(LLONG_MAX);   // exists but unreadable: refuse everything
+    return present(std::stoll(v));
+}
+
 TokenDenylist::TokenDenylist(Options options) : opts_(std::move(options)) {
     lookup_ = [this](const std::string& jti) { return redisLookup(jti); };
     store_ = [this](const std::string& jti, int ttl) { return redisStore(jti, ttl); };
     ping_ = [this]() { return redisPing(); };
+    user_lookup_ = [this](const std::string& k) { return redisUserLookup(k); };
 }
 
-TokenDenylist::TokenDenylist(Options options, Lookup lookup, Store store, Ping ping)
+TokenDenylist::TokenDenylist(Options options, Lookup lookup, Store store, Ping ping,
+                             UserLookup user_lookup)
     : opts_(std::move(options)),
       lookup_(std::move(lookup)),
       store_(std::move(store)),
-      ping_(std::move(ping)) {}
+      ping_(std::move(ping)),
+      user_lookup_(std::move(user_lookup)) {}
 
 TokenDenylist::~TokenDenylist() {
 #ifdef HTTPBRIDGE_HAS_HIREDIS
@@ -49,11 +77,16 @@ void TokenDenylist::pruneLocked(std::time_t now) {
         if (it->second.until <= now) it = cache_.erase(it);
         else ++it;
     }
+    for (auto it = epoch_cache_.begin(); it != epoch_cache_.end();) {
+        if (it->second.until <= now) it = epoch_cache_.erase(it);
+        else ++it;
+    }
     // Still over the bound after dropping what expired: the entries left are all
     // live, so there is no principled one to evict. Drop the lot — correctness is
     // unaffected (every verdict is re-fetched) and the alternative is unbounded
     // growth under a flood of distinct jtis.
     if (cache_.size() > opts_.max_cache_entries) cache_.clear();
+    if (epoch_cache_.size() > opts_.max_cache_entries) epoch_cache_.clear();
 }
 
 void TokenDenylist::cachePutLocked(const std::string& jti, Revocation v, std::time_t now) {
@@ -104,6 +137,55 @@ bool TokenDenylist::revoke(const std::string& jti, int ttl_seconds) {
     return ok;
 }
 
+std::string TokenDenylist::userKey(const std::string& tenant, const std::string& subject) const {
+    return opts_.user_key_prefix + lowerTrim(tenant) + ":" + lowerTrim(subject);
+}
+
+UserEpoch TokenDenylist::lookupEpoch(const std::string& k) {
+    const std::time_t now = std::time(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = epoch_cache_.find(k);
+        if (it != epoch_cache_.end() && it->second.until > now) return it->second.value;
+    }
+    const UserEpoch v = user_lookup_ ? user_lookup_(k) : UserEpoch::unknown();
+    // As for the jti verdict: Unknown is not an answer and is never remembered.
+    if (v.state != UserEpoch::State::Unknown && opts_.cache_ttl > 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (epoch_cache_.size() >= opts_.max_cache_entries) pruneLocked(now);
+        epoch_cache_[k] = EpochEntry{v, now + opts_.cache_ttl};
+    }
+    return v;
+}
+
+bool TokenDenylist::permitsUser(const std::string& tenant, const std::string& subject,
+                                std::optional<long long> iat, Revocation* verdict) {
+    Revocation v = Revocation::Allowed;
+    if (opts_.enabled && !lowerTrim(tenant).empty() && !lowerTrim(subject).empty()) {
+        const UserEpoch e = lookupEpoch(userKey(tenant, subject));
+        switch (e.state) {
+            case UserEpoch::State::Absent:
+                v = Revocation::Allowed;
+                break;
+            case UserEpoch::State::Present:
+                // iat <= epoch is refused: a token minted in the very second of the
+                // suspension may predate it. No iat cannot be placed at all.
+                v = (iat && *iat > e.epoch) ? Revocation::Allowed : Revocation::Revoked;
+                break;
+            case UserEpoch::State::Unknown:
+                v = Revocation::Unknown;
+                break;
+        }
+    }
+    if (verdict) *verdict = v;
+    switch (v) {
+        case Revocation::Allowed: return true;
+        case Revocation::Revoked: return false;
+        case Revocation::Unknown: return opts_.fail_open;
+    }
+    return opts_.fail_open;
+}
+
 bool TokenDenylist::healthy() {
     if (!opts_.enabled) return true;
     return ping_ ? ping_() : false;
@@ -112,6 +194,7 @@ bool TokenDenylist::healthy() {
 void TokenDenylist::clearCache() {
     std::lock_guard<std::mutex> lock(mutex_);
     cache_.clear();
+    epoch_cache_.clear();
 }
 
 // ---- Redis backend --------------------------------------------------------
@@ -159,6 +242,27 @@ Revocation TokenDenylist::redisLookup(const std::string& jti) {
     return present ? Revocation::Revoked : Revocation::Allowed;
 }
 
+UserEpoch TokenDenylist::redisUserLookup(const std::string& k) {
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    if (!ensureConnectedLocked()) return UserEpoch::unknown();
+    auto* reply = static_cast<redisReply*>(redisCommand(ctx_, "GET %s", k.c_str()));
+    if (!reply || ctx_->err || reply->type == REDIS_REPLY_ERROR) {
+        if (reply) freeReplyObject(reply);
+        if (ctx_) { redisFree(ctx_); ctx_ = nullptr; }
+        return UserEpoch::unknown();   // NOT "absent" — we simply do not know
+    }
+    UserEpoch out = UserEpoch::absent();
+    if (reply->type == REDIS_REPLY_STRING) {
+        out = UserEpoch::fromValue(std::string(reply->str, reply->len));
+    } else if (reply->type == REDIS_REPLY_INTEGER) {
+        out = UserEpoch::present(reply->integer);
+    } else if (reply->type != REDIS_REPLY_NIL) {
+        out = UserEpoch::present(LLONG_MAX);   // exists, not a value we understand
+    }
+    freeReplyObject(reply);
+    return out;
+}
+
 bool TokenDenylist::redisStore(const std::string& jti, int ttl_seconds) {
     std::lock_guard<std::mutex> lock(conn_mutex_);
     if (!ensureConnectedLocked()) return false;
@@ -193,6 +297,7 @@ bool TokenDenylist::redisPing() {
 // with revocation enabled, so this is reached only if that gate is bypassed.
 bool TokenDenylist::ensureConnectedLocked() { return false; }
 Revocation TokenDenylist::redisLookup(const std::string&) { return Revocation::Unknown; }
+UserEpoch TokenDenylist::redisUserLookup(const std::string&) { return UserEpoch::unknown(); }
 bool TokenDenylist::redisStore(const std::string&, int) { return false; }
 bool TokenDenylist::redisPing() { return false; }
 

@@ -19,6 +19,7 @@
 #include <ctime>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -31,6 +32,29 @@ enum class Revocation {
     Allowed,  // definitely not revoked
     Revoked,  // definitely revoked
     Unknown,  // could not be established — the store could not be reached
+};
+
+/**
+ * What the store holds for one `auth:revoked_user:{tenant}:{subject}` key.
+ *
+ * Absent and Present are answers; Unknown is the absence of one (the store
+ * could not be reached) and is never cached, exactly as for the jti verdict.
+ */
+struct UserEpoch {
+    enum class State { Absent, Present, Unknown };
+    State state = State::Unknown;
+    long long epoch = 0;   // Unix seconds; meaningful only when Present
+
+    static UserEpoch absent() { return {State::Absent, 0}; }
+    static UserEpoch unknown() { return {State::Unknown, 0}; }
+    static UserEpoch present(long long e) { return {State::Present, e}; }
+    /**
+     * The raw value of an existing key. Integer Unix seconds, surrounding space
+     * tolerated. Anything else is still a key that EXISTS — somebody meant to
+     * suspend — so it reads as an epoch later than any real `iat` and refuses
+     * every token until the key expires. A malformed write must not be a pardon.
+     */
+    static UserEpoch fromValue(const std::string& raw);
 };
 
 /**
@@ -73,6 +97,16 @@ enum class Revocation {
  * for `cache_ttl` seconds. That is the revocation LATENCY: a signed-out token
  * keeps working for at most that long, against the 900-3600s it used to get.
  * Set it to 0 to check every time.
+ *
+ * THE PER-USER EPOCH (PLAN_security_and_function_gaps.md, Phase 2 §2). A
+ * suspension (ldap_manager `POST /internal/users/suspend`) cannot enumerate the
+ * jtis of every session a person holds, so it writes ONE key per (tenant,
+ * subject) — `auth:revoked_user:{tenant}:{subject}`, both halves lower-cased and
+ * trimmed, value = the Unix second of the suspension — and every bridge JWT for
+ * that subject ACTING IN that tenant with `iat` <= the value is refused. A token
+ * with no `iat` is refused whenever the key exists. Same store, same cache TTL,
+ * same fail-closed / AUTH_REVOCATION_FAIL_OPEN policy as the jti check; what is
+ * cached is the epoch itself, so one lookup still tells older tokens from newer.
  */
 class TokenDenylist {
 public:
@@ -91,6 +125,9 @@ public:
         // Bound on the verdict cache, so a flood of distinct jtis cannot grow it
         // without limit. Entries are short-lived; this is a backstop, not a policy.
         std::size_t max_cache_entries = 100000;
+        // The per-user revocation epoch. Binding name — ldap_manager writes it.
+        // Last, so the positional aggregate initialisers above stay valid.
+        std::string user_key_prefix = "auth:revoked_user:";
     };
 
     // Backend seams. Injected so the caching and fail-closed policy — the parts
@@ -98,11 +135,15 @@ public:
     using Lookup = std::function<Revocation(const std::string& jti)>;
     using Store = std::function<bool(const std::string& jti, int ttl_seconds)>;
     using Ping = std::function<bool()>;
+    // Given the FULL key (`auth:revoked_user:{tenant}:{subject}`), what is there.
+    using UserLookup = std::function<UserEpoch(const std::string& key)>;
 
     // Redis-backed.
     explicit TokenDenylist(Options options);
-    // Test-injected backend.
-    TokenDenylist(Options options, Lookup lookup, Store store, Ping ping);
+    // Test-injected backend. Without a UserLookup the epoch has no answer
+    // (Unknown), which fail-closed refuses — never a silent permit.
+    TokenDenylist(Options options, Lookup lookup, Store store, Ping ping,
+                  UserLookup user_lookup = nullptr);
     ~TokenDenylist();
 
     /**
@@ -128,6 +169,22 @@ public:
      */
     bool permits(const std::string& jti);
 
+    /** `auth:revoked_user:{tenant}:{subject}`, both halves lower-cased and trimmed. */
+    std::string userKey(const std::string& tenant, const std::string& subject) const;
+
+    /**
+     * May a token for `subject`, issued at `iat`, act in `tenant`?
+     *
+     * Refused when the epoch key exists and `iat` <= its value, or when it
+     * exists and the token has no `iat`. An unreachable store is refused unless
+     * fail_open. No tenant or no subject means there is no key to ask: permitted
+     * here, and left to the checks that own those claims. `verdict`, when given,
+     * receives the raw outcome (Allowed / Revoked / Unknown) so the caller can
+     * say `session revoked` only when that is what happened.
+     */
+    bool permitsUser(const std::string& tenant, const std::string& subject,
+                     std::optional<long long> iat, Revocation* verdict = nullptr);
+
     /** True if the store answers. Used by the startup gate, as auditing does. */
     bool healthy();
 
@@ -143,7 +200,13 @@ private:
         std::time_t until;
     };
 
+    struct EpochEntry {
+        UserEpoch value;
+        std::time_t until;
+    };
+
     std::string key(const std::string& jti) const { return opts_.key_prefix + jti; }
+    UserEpoch lookupEpoch(const std::string& key);
     // mutex_ held.
     void cachePutLocked(const std::string& jti, Revocation v, std::time_t now);
     void pruneLocked(std::time_t now);
@@ -151,6 +214,7 @@ private:
     // Redis implementations behind the seams above (no-ops without hiredis).
     bool ensureConnectedLocked();
     Revocation redisLookup(const std::string& jti);
+    UserEpoch redisUserLookup(const std::string& key);
     bool redisStore(const std::string& jti, int ttl_seconds);
     bool redisPing();
 
@@ -158,9 +222,11 @@ private:
     Lookup lookup_;
     Store store_;
     Ping ping_;
+    UserLookup user_lookup_;
 
     std::mutex mutex_;
     std::unordered_map<std::string, Entry> cache_;  // guarded by mutex_
+    std::unordered_map<std::string, EpochEntry> epoch_cache_;  // guarded by mutex_
     // Guards the Redis connection specifically, so a slow socket does not also
     // block readers that only need the cache.
     std::mutex conn_mutex_;
