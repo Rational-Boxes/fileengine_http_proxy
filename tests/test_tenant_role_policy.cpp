@@ -30,6 +30,7 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -150,4 +151,112 @@ TEST(TenantRolePolicy, ADeploymentGroupMisplacedInsideATenantIsStillRefused) {
     EXPECT_TRUE(isWithinTenantScope(misplaced, kTenants)) << "the search would reach it";
     EXPECT_TRUE(isDeploymentRole("system_security")) << "and the filter must refuse it";
     EXPECT_TRUE(stripDeploymentRoles({"system_security"}).empty());
+}
+
+// ── the reserved-name rule shared with the Python doors ────────────────────
+//
+// PLAN_security_and_function_gaps.md S1. Mirrors ldap_manager's
+// tests/test_reserved_role_policy.py case for case: a group under a TENANT's ou
+// with one of these names confers nothing, however it is spelled.
+
+TEST(ReservedDirectoryRole, RefusesTheSameNamesAsThePythonTwin) {
+    for (const char* name : {"system_admin", "System_Admin", "SYSTEM_ADMIN", " system_admin ",
+                             "system_admin\t", "system_owner", "system_observer", "system_",
+                             "tenant_admin", "Tenant_Admin", "erasure_admin",
+                             "accountability_reader"}) {
+        EXPECT_TRUE(isReservedDirectoryRole(name)) << "'" << name << "' must be reserved";
+    }
+}
+
+TEST(ReservedDirectoryRole, LeavesTheSameOrdinaryNamesAsThePythonTwin) {
+    for (const char* name : {"administrators", "erasure_admins", "engineering", "file_services",
+                             "extraction_editors", "share_external", "systematic",
+                             "system admin", "my_system_admin", ""}) {
+        EXPECT_FALSE(isReservedDirectoryRole(name)) << "'" << name << "' must stay ordinary";
+    }
+}
+
+TEST(ReservedDirectoryRole, NormalisesAsLdapComparesACn) {
+    EXPECT_EQ(normaliseRoleName("  System__Admin "), "system__admin");
+    EXPECT_EQ(normaliseRoleName("Erasure   Admin"), "erasure admin");
+    EXPECT_EQ(normaliseRoleName("\tTenant_Admin\n"), "tenant_admin");
+    EXPECT_EQ(normaliseRoleName(""), "");
+    EXPECT_EQ(normaliseRoleName("   "), "");
+}
+
+TEST(ReservedDirectoryRole, StripKeepsOrderAndDropsOnlyReserved) {
+    EXPECT_EQ(stripReservedDirectoryRoles(
+                  {"engineering", "system_admin", "administrators", "Tenant_Admin", "users"}),
+              (std::vector<std::string>{"engineering", "administrators", "users"}));
+}
+
+TEST(ReservedDirectoryRole, DeploymentPrefixIsNowCaseAndSpaceInsensitive) {
+    // The old check was a byte prefix, so `System_Admin` — which LDAP treats as
+    // the same cn — slipped past it on the Basic path.
+    EXPECT_TRUE(isDeploymentRole("System_Admin"));
+    EXPECT_TRUE(isDeploymentRole(" system_owner"));
+    EXPECT_TRUE(stripDeploymentRoles({"SYSTEM_ADMIN", "users"}) ==
+                (std::vector<std::string>{"users"}));
+    // Deployment-only stripping does not touch the core-only names.
+    EXPECT_FALSE(isDeploymentRole("tenant_admin"));
+}
+
+// ── where the rule is applied ──────────────────────────────────────────────
+
+TEST(ReservedDirectoryRole, MintedRolesNeverCarryAReservedName) {
+    // getRolesByTenant's output: a planted cn=system_admin under ou=default.
+    const std::map<std::string, std::vector<std::string>> raw = {
+        {"default", {"administrators", "system_admin", "users"}},
+        {"acme", {"erasure_admin", "engineering"}},
+    };
+    const auto out = stripReservedByTenant(raw);
+    EXPECT_EQ(out.at("default"), (std::vector<std::string>{"administrators", "users"}));
+    EXPECT_EQ(out.at("acme"), (std::vector<std::string>{"engineering"}));
+}
+
+TEST(ReservedDirectoryRole, ATenantHeldOnlyThroughAReservedGroupIsNotMinted) {
+    // Mirrors roles_in_tenant: empty after stripping means not a member. A
+    // reserved group is not a way into a tenant either.
+    const auto out = stripReservedByTenant({{"default", {"users"}}, {"evil", {"system_admin"}}});
+    EXPECT_EQ(out.count("evil"), 0u);
+    EXPECT_EQ(out.count("default"), 1u);
+}
+
+TEST(ReservedDirectoryRole, BasicRolesAreTheRequestedTenantsOnly) {
+    // S11: Basic used to carry the union of every tenant's groups. A member of
+    // `default` (contributors) and `filenginetest` (users) asking for
+    // filenginetest gets filenginetest's roles and nothing else.
+    const std::map<std::string, std::vector<std::string>> byTenant = {
+        {"default", {"contributors", "share_external", "administrators"}},
+        {"filenginetest", {"users"}},
+    };
+    EXPECT_EQ(rolesInTenant(byTenant, "filenginetest"), (std::vector<std::string>{"users"}));
+    EXPECT_EQ(rolesInTenant(byTenant, "default"),
+              (std::vector<std::string>{"contributors", "share_external", "administrators"}));
+}
+
+TEST(ReservedDirectoryRole, BasicRolesForANonMemberAreEmpty) {
+    const std::map<std::string, std::vector<std::string>> byTenant = {{"default", {"users"}}};
+    EXPECT_TRUE(rolesInTenant(byTenant, "acme").empty());
+    EXPECT_TRUE(rolesInTenant(byTenant, "").empty());
+}
+
+TEST(ReservedDirectoryRole, BasicRolesAreStrippedEvenIfTheMapWasNot) {
+    // Defence in depth: the map may come from somewhere that forgot to strip.
+    EXPECT_EQ(rolesInTenant({{"default", {"System_Admin", "users"}}}, "default"),
+              (std::vector<std::string>{"users"}));
+    EXPECT_TRUE(rolesInTenant({{"default", {"tenant_admin"}}}, "default").empty());
+}
+
+TEST(ReservedDirectoryRole, TheRoleApiRefusesReservedNamesPlusTheAliasedGroups) {
+    // refuseReservedRole: the directory names plus the two groups the bridge
+    // aliases INTO core-only roles.
+    for (const char* name : {"system_admin", "System_Owner", "tenant_admin", "erasure_admin",
+                             "accountability_reader", "administrators", "Erasure_Admins",
+                             " administrators "}) {
+        EXPECT_TRUE(isRoleApiReservedName(name)) << name;
+    }
+    for (const char* name : {"engineering", "users", "file_services", "systematic"}) {
+        EXPECT_FALSE(isRoleApiReservedName(name)) << name;
+    }
 }
