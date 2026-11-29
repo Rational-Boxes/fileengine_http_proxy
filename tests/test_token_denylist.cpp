@@ -22,7 +22,10 @@
  */
 #include <gtest/gtest.h>
 
+#include <map>
+#include <optional>
 #include <set>
+#include <vector>
 #include <string>
 
 #include "token_denylist.h"
@@ -213,4 +216,223 @@ TEST(TokenDenylist, HealthyFollowsTheStore) {
     EXPECT_TRUE(d.healthy());
     r.reachable = false;
     EXPECT_FALSE(d.healthy());
+}
+
+// ---- the per-user revocation epoch (auth:revoked_user:{tenant}:{subject}) ---
+//
+// PLAN_security_and_function_gaps.md, Phase 2 §2. A suspension cannot name the
+// jtis of every session the person holds, so it names the PERSON instead: one
+// key per (tenant, subject) holding the Unix second the suspension happened.
+// Every token for that subject acting in that tenant and issued at or before
+// that second is refused. Tokens issued after it — a re-invited person signing
+// in again — are not.
+
+namespace {
+
+using httpbridge::UserEpoch;
+
+struct FakeEpochs {
+    std::map<std::string, std::string> keys;   // full Redis key -> raw value
+    bool reachable = true;
+    int lookups = 0;
+    std::vector<std::string> asked;
+
+    TokenDenylist::UserLookup lookup() {
+        return [this](const std::string& key) {
+            ++lookups;
+            asked.push_back(key);
+            if (!reachable) return UserEpoch::unknown();
+            auto it = keys.find(key);
+            if (it == keys.end()) return UserEpoch::absent();
+            return UserEpoch::fromValue(it->second);
+        };
+    }
+};
+
+TokenDenylist makeWithEpochs(FakeRedis& r, FakeEpochs& e, int cache_ttl = 0,
+                             bool fail_open = false) {
+    return TokenDenylist(opts(cache_ttl, fail_open), r.lookup(), r.store(), r.ping(),
+                         e.lookup());
+}
+
+const char* kKey = "auth:revoked_user:default:throwaway@rationalboxes.com";
+
+}  // namespace
+
+TEST(UserRevocationEpoch, TheKeyNameIsTheContractOne) {
+    // Binding name: ldap_manager writes it, every door reads it. Lower-cased and
+    // trimmed on both halves, so "Default" and " Throwaway@… " find the same key.
+    FakeRedis r;
+    TokenDenylist d(opts(), r.lookup(), r.store(), r.ping());
+    EXPECT_EQ(d.userKey("default", "throwaway@rationalboxes.com"), kKey);
+    EXPECT_EQ(d.userKey(" Default ", "  Throwaway@RationalBoxes.com\t"), kKey);
+}
+
+TEST(UserRevocationEpoch, NoKeyMeansNoSuspension) {
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e);
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+    ASSERT_EQ(e.asked.size(), 1u);
+    EXPECT_EQ(e.asked[0], kKey);
+}
+
+TEST(UserRevocationEpoch, RefusesATokenIssuedBeforeTheEpoch) {
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "2000";
+    auto d = makeWithEpochs(r, e);
+    Revocation v = Revocation::Allowed;
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1999, &v));
+    EXPECT_EQ(v, Revocation::Revoked);
+}
+
+TEST(UserRevocationEpoch, RefusesATokenIssuedInTheSameSecond) {
+    // iat <= epoch. Seconds are coarse; a token minted in the very second of the
+    // suspension may have been minted just before it, so it does not get the
+    // benefit of the doubt.
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "2000";
+    auto d = makeWithEpochs(r, e);
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 2000));
+}
+
+TEST(UserRevocationEpoch, PermitsATokenIssuedAfterTheEpoch) {
+    // A re-invited person signing in again is not locked out for 30 days.
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "2000";
+    auto d = makeWithEpochs(r, e);
+    Revocation v = Revocation::Revoked;
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", 2001, &v));
+    EXPECT_EQ(v, Revocation::Allowed);
+}
+
+TEST(UserRevocationEpoch, ATokenWithNoIatIsRefusedWheneverTheKeyExists) {
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e);
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", std::nullopt));
+    e.keys[kKey] = "2000";
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", std::nullopt));
+}
+
+TEST(UserRevocationEpoch, AnUnreadableValueRefusesEveryToken) {
+    // The key exists, so somebody meant to suspend; a value we cannot read is not
+    // a reason to let anyone through.
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "not-a-number";
+    auto d = makeWithEpochs(r, e);
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 99999999999LL));
+}
+
+TEST(UserRevocationEpoch, IsPerTenantAndPerSubject) {
+    // Suspended in `default` is not suspended in `acme`, and the epoch of one
+    // person is nobody else's.
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "2000";
+    auto d = makeWithEpochs(r, e);
+    EXPECT_TRUE(d.permitsUser("acme", "throwaway@rationalboxes.com", 1000));
+    EXPECT_TRUE(d.permitsUser("default", "testuser", 1000));
+    EXPECT_FALSE(d.permitsUser("DEFAULT", "Throwaway@rationalboxes.com", 1000));
+}
+
+TEST(UserRevocationEpoch, RefusesWhenTheStoreCannotBeReached) {
+    // Same policy as the jti denylist: fail closed.
+    FakeRedis r; FakeEpochs e;
+    e.reachable = false;
+    auto d = makeWithEpochs(r, e);
+    Revocation v = Revocation::Allowed;
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000, &v));
+    EXPECT_EQ(v, Revocation::Unknown);
+}
+
+TEST(UserRevocationEpoch, FailOpenHonoursAnUnknownVerdictWhenAskedTo) {
+    FakeRedis r; FakeEpochs e;
+    e.reachable = false;
+    auto d = makeWithEpochs(r, e, /*cache_ttl=*/0, /*fail_open=*/true);
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+}
+
+TEST(UserRevocationEpoch, CachesTheEpochNotTheVerdict) {
+    // One lookup serves tokens of every iat for cache_ttl — the cached thing is
+    // the epoch, so an older and a newer token are still told apart.
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "2000";
+    auto d = makeWithEpochs(r, e, /*cache_ttl=*/60);
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", 3000));
+    EXPECT_FALSE(d.permitsUser("default", "Throwaway@rationalboxes.com", std::nullopt));
+    EXPECT_EQ(e.lookups, 1);
+}
+
+TEST(UserRevocationEpoch, CachesAbsenceToo) {
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e, /*cache_ttl=*/60);
+    EXPECT_TRUE(d.permitsUser("default", "testuser", 1000));
+    EXPECT_TRUE(d.permitsUser("default", "testuser", 1000));
+    EXPECT_EQ(e.lookups, 1);
+}
+
+TEST(UserRevocationEpoch, ZeroCacheTtlAsksEveryTime) {
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e, /*cache_ttl=*/0);
+    d.permitsUser("default", "testuser", 1000);
+    d.permitsUser("default", "testuser", 1000);
+    EXPECT_EQ(e.lookups, 2);
+}
+
+TEST(UserRevocationEpoch, NeverCachesAnUnknown) {
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e, /*cache_ttl=*/300);
+    e.reachable = false;
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+    e.reachable = true;
+    e.keys[kKey] = "2000";
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+    EXPECT_EQ(e.lookups, 2);
+}
+
+TEST(UserRevocationEpoch, ClearCacheDropsEpochsToo) {
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e, /*cache_ttl=*/300);
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+    e.keys[kKey] = "2000";
+    d.clearCache();
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+}
+
+TEST(UserRevocationEpoch, DisabledMeansDisabled) {
+    FakeRedis r; FakeEpochs e;
+    e.keys[kKey] = "2000";
+    auto o = opts();
+    o.enabled = false;
+    TokenDenylist d(o, r.lookup(), r.store(), r.ping(), e.lookup());
+    EXPECT_TRUE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+    EXPECT_EQ(e.lookups, 0);
+}
+
+TEST(UserRevocationEpoch, NoSubjectOrNoTenantHasNoKeyToAsk) {
+    // Nothing to key on; the request is refused (or not) by the checks that own
+    // those claims — tenant membership refuses an empty tenant already.
+    FakeRedis r; FakeEpochs e;
+    auto d = makeWithEpochs(r, e);
+    EXPECT_TRUE(d.permitsUser("", "throwaway@rationalboxes.com", 1000));
+    EXPECT_TRUE(d.permitsUser("default", "  ", 1000));
+    EXPECT_EQ(e.lookups, 0);
+}
+
+TEST(UserRevocationEpoch, WithoutAnInjectedEpochLookupTheTestConstructorFailsClosed) {
+    // The four-argument seam predates the epoch. Rather than silently permit,
+    // it has no answer — Unknown — and fail-closed refuses.
+    FakeRedis r;
+    TokenDenylist d(opts(), r.lookup(), r.store(), r.ping());
+    EXPECT_FALSE(d.permitsUser("default", "throwaway@rationalboxes.com", 1000));
+}
+
+TEST(UserEpochValue, ParsesIntegerSeconds) {
+    EXPECT_EQ(UserEpoch::fromValue("1764400000").state, UserEpoch::State::Present);
+    EXPECT_EQ(UserEpoch::fromValue("1764400000").epoch, 1764400000LL);
+    EXPECT_EQ(UserEpoch::fromValue(" 42 ").epoch, 42LL);
+    // Malformed: present, and later than any iat.
+    const auto bad = UserEpoch::fromValue("12abc");
+    EXPECT_EQ(bad.state, UserEpoch::State::Present);
+    EXPECT_GT(bad.epoch, 4102444800LL);
+    EXPECT_GT(UserEpoch::fromValue("").epoch, 4102444800LL);
 }
