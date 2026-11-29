@@ -646,6 +646,11 @@ LDAPAuthenticator::getRolesByTenant(const std::string& username) {
                 ldap_value_free_len(cnv);
             }
             if (role.empty()) continue;
+            if (fileengine::tenant_roles::isReservedDirectoryRole(role)) {
+                webdav::warnLog("LDAPAuthenticator::getRolesByTenant: REFUSED reserved role '" +
+                                role + "' held by '" + username + "' in tenant '" + tenant +
+                                "' (" + gdn + ") — a tenant's directory cannot confer it");
+            }
             auto& v = byTenant[tenant];
             if (std::find(v.begin(), v.end(), role) == v.end()) v.push_back(role);
         }
@@ -653,6 +658,14 @@ LDAPAuthenticator::getRolesByTenant(const std::string& username) {
     if (groups) ldap_msgfree(groups);
     ldap_unbind_ext_s(ld, nullptr, nullptr);
 
+    // S1 (PLAN_security_and_function_gaps.md): this map is what mintJwt signs,
+    // and it used to copy every group cn verbatim — so a tenant admin who made a
+    // `system_admin` group in their own tenant and joined it was minted
+    // break-glass. Reserved names are dropped here, and a tenant held ONLY
+    // through reserved groups is not a membership. The derived tenant_admin /
+    // erasure_admin are added later from administrators / erasure_admins
+    // (effectiveRoles), never carried in the token.
+    byTenant = fileengine::tenant_roles::stripReservedByTenant(byTenant);
     for (auto& kv : byTenant) std::sort(kv.second.begin(), kv.second.end());
     webdav::debugLog("LDAPAuthenticator::getRolesByTenant: '" + username + "' has roles in " +
                      std::to_string(byTenant.size()) + " tenant(s)");
@@ -1137,6 +1150,13 @@ std::vector<std::string> LDAPAuthenticator::collectTenantGroupRoles(LDAP* ld, co
         webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups:   Role " + std::to_string(i+1) + ": " + roles[i]);
     }
 
+    // S1: reserved names (system_*, tenant_admin, erasure_admin,
+    // accountability_reader) confer nothing from a tenant's directory. Stripped
+    // BEFORE the alias mapping below, so the derived tenant_admin/erasure_admin
+    // still come from administrators/erasure_admins. (extractRolesFromGroups
+    // keeps its own deployment-prefix refusal as a second layer.)
+    roles = fileengine::tenant_roles::stripReservedDirectoryRoles(roles);
+
     // If no specific roles found, assign default 'users' role
     if (roles.empty()) {
         roles.push_back("users");
@@ -1146,8 +1166,9 @@ std::vector<std::string> LDAPAuthenticator::collectTenantGroupRoles(LDAP* ld, co
     // The core grants admin of THE CALLER'S OWN tenant (root-level create,
     // ACL/role admin, permission bypass) to `tenant_admin`, whose bypass cannot
     // cross tenants (security review H2). The global `system_admin` is NOT
-    // granted here; a platform operator gets it only via a group literally named
-    // `system_admin`, already carried in `roles` verbatim.
+    // granted here, and since S1 a group literally named `system_admin` under a
+    // tenant's ou confers nothing either (stripped above). No tenant door
+    // confers it.
     if (std::find(roles.begin(), roles.end(), "administrators") != roles.end() &&
         std::find(roles.begin(), roles.end(), "tenant_admin") == roles.end()) {
         roles.push_back("tenant_admin");

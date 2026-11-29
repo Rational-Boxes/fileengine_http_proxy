@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "http_server.h"
+#include "tenant_role_policy.h"
 #include "utils.h"
 
 #include <Poco/Net/SSLManager.h>
@@ -186,7 +187,16 @@ int main() {
         webdav::getEnvOrDefault("INTEGRATION_ALLOW_SERVICE", "false") == "true";
     for (auto& r : webdav::splitString(webdav::getEnvOrDefault("INTEGRATION_SERVICE_ROLES", ""), ',')) {
         const std::string t = webdav::trim(r);
-        if (!t.empty()) cfg.integration_service_roles.push_back(t);
+        if (t.empty()) continue;
+        // S1: an integration service token is a bearer like any other, and the
+        // request path strips reserved names from every bearer — so one listed
+        // here would be signed and then silently ignored. Say so at startup.
+        if (fileengine::tenant_roles::isReservedDirectoryRole(t)) {
+            webdav::errorLog("INTEGRATION_SERVICE_ROLES: ignoring reserved role '" + t +
+                             "' — no tenant door confers it");
+            continue;
+        }
+        cfg.integration_service_roles.push_back(t);
     }
     if (!cfg.integration_issuer.empty() && !cfg.integration_public_key.empty()) {
         webdav::errorLog("Integration token exchange ENABLED for issuer '" + cfg.integration_issuer + "'");

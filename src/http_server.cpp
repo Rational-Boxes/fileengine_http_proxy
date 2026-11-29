@@ -19,6 +19,8 @@
 #include "utils.h"
 #include "jwt.h"
 #include "tenant_state_policy.h"
+#include "tenant_role_policy.h"
+#include "token_roles.h"
 #include "http_client.h"
 #include "client_ip.h"
 #include "cors.h"
@@ -619,9 +621,9 @@ private:
     // Add roles to the auth context, aliasing the tenant "administrators" role to
     // the tenant-scoped "tenant_admin" so the core grants a tenant admin full
     // access to THEIR OWN tenant's files — and never beyond it (security review
-    // H2). The global "system_admin" bypass is NOT granted here; a platform
-    // operator gets it only by being a member of a group literally named
-    // "system_admin", which passes through verbatim below.
+    // H2). The global "system_admin" bypass is NOT granted here, and no
+    // session carries it: reserved names are stripped from every role source
+    // (S1, tenant_role_policy.h) before this table is applied.
     // Group name -> core role name. The core gates on ROLES; the directory holds
     // GROUPS, and the two are deliberately spelled differently (plural group,
     // singular role) so neither is mistaken for the other.
@@ -646,7 +648,7 @@ private:
     }
 
     // The roles a request actually carries to the core: the session's roles
-    // verbatim (including "system_admin" iff the user is in that group) plus the
+    // (reserved names already stripped — S1) plus the
     // role each aliased group derives. Sorted and de-duplicated — roles are a set.
     //
     // This is also what /whoami and /introspect report. They used to echo the
@@ -1356,13 +1358,19 @@ private:
         // empty), else the impersonated user would be evaluated with the caller's
         // privileges (e.g. an admin's system_admin bypass).
         fillAuth(a, id);
+        // A ?roles what-if is held to the same reserved-name rule as a real
+        // session (S1): no door confers system_admin or a forged core role, so
+        // a check claiming one would answer a question about a principal that
+        // cannot exist.
+        const auto whatIf = fileengine::tenant_roles::stripReservedDirectoryRoles(
+            webdav::splitString(qRoles, ','));
         if (!qUser.empty()) {
             a->set_user(qUser);
             a->clear_roles();  // impersonation: caller's roles must not leak
-            addRolesAliased(a, webdav::splitString(qRoles, ','));
+            addRolesAliased(a, whatIf);
         } else if (!qRoles.empty()) {
             a->clear_roles();
-            addRolesAliased(a, webdav::splitString(qRoles, ','));
+            addRolesAliased(a, whatIf);
         }
         auto r = grpc_->checkPermission(rq);
         if (!r.success()) return mapError(resp, r.error());
@@ -1465,24 +1473,35 @@ private:
     // them as break-glass in the tenant, past the erasure gate and every ACL.
     // Only a real system_admin (from the LDAP group of that name) may touch
     // these through the role API at all.
+    //
+    // The names come from tenant_role_policy.h (isRoleApiReservedName): the
+    // shared reserved-directory rule (system_* by prefix, tenant_admin,
+    // erasure_admin, accountability_reader — normalised as LDAP compares a cn)
+    // plus the administrators / erasure_admins groups the doors alias into
+    // core-only roles.
     static bool isReservedRole(const std::string& raw) {
         std::string r;
         try { Poco::URI::decode(raw, r); } catch (...) { r = raw; }
-        std::transform(r.begin(), r.end(), r.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        r = webdav::trim(r);
-        static const std::vector<std::string> kReserved = {
-            "system_admin", "tenant_admin", "erasure_admin",
-            "administrators", "erasure_admins",
-        };
-        return std::find(kReserved.begin(), kReserved.end(), r) != kReserved.end();
+        return fileengine::tenant_roles::isRoleApiReservedName(r);
     }
 
-    bool refuseReservedRole(const AuthIdentity& id, const std::string& role,
+    // Refused for EVERY caller, including one presenting system_admin.
+    //
+    // This used to let a system_admin through. That exemption is what S1
+    // turned into an escalation: a tenant admin created a `system_admin` group
+    // in their own tenant, was minted the role, and then wrote erasure_admin
+    // into user_roles — a grant that outlived deleting the group. Since S1 no
+    // path into this door can confer system_admin at all: password, OAuth,
+    // refresh, key:secret and Basic roles all come from getRolesByTenant
+    // (ou=tenants only, reserved names stripped), and bearer roles are
+    // stripped again on every request (tokenRolesForTenant). This bridge has
+    // NO deployment-tier source of roles (it never searches ou=system), so the
+    // exemption would be dead code at best and a re-opened hole at worst.
+    // Deployment operators administer these through the directory / the
+    // management console, not through a tenant door's role API.
+    bool refuseReservedRole(const AuthIdentity& /*id*/, const std::string& role,
                             HTTPServerResponse& resp) {
         if (!isReservedRole(role)) return false;
-        if (std::find(id.roles.begin(), id.roles.end(), "system_admin") != id.roles.end())
-            return false;
         sendJson(resp, HTTPResponse::HTTP_FORBIDDEN,
                  R"({"error":"reserved role: membership is managed in the directory"})");
         return true;
@@ -1647,7 +1666,11 @@ private:
     }
 
     // --- admin ---
+    // Both admin-only (S3): the core checks only this bridge's own service
+    // capability, so without the gate any signed-in member could read the
+    // tenant's storage figures and kick a sync.
     void storageUsage(HTTPServerResponse& resp, const AuthIdentity& id) {
+        if (!requireTenantAdmin(id, resp)) return;
         fileengine_rpc::StorageUsageRequest rq;
         rq.set_tenant(id.tenant);
         fillAuth(rq.mutable_auth(), id);
@@ -1661,6 +1684,7 @@ private:
     }
 
     void triggerSync(HTTPServerResponse& resp, const AuthIdentity& id) {
+        if (!requireTenantAdmin(id, resp)) return;
         fileengine_rpc::TriggerSyncRequest rq;
         rq.set_tenant(id.tenant);
         fillAuth(rq.mutable_auth(), id);
@@ -1936,10 +1960,11 @@ private:
         // tree. The bearer path already checks membership unconditionally
         // (tokenTenantMember); this makes the Basic path symmetric. Host still
         // selects the tenant — it just no longer authorizes access to it.
-        bool member = false;
-        for (const auto& t : ldap_->getTenantsForUser(out.user))
-            if (t == out.tenant) { member = true; break; }
-        if (!member) {
+        //
+        // Membership is "holds a non-reserved group in this tenant" — the roles
+        // authenticateBasic resolved for out.tenant (S11). Same answer the token
+        // map gives the bearer path, from the same lookup.
+        if (out.roles.empty()) {
             forbidTenant(resp, out.tenant);
             return false;
         }
@@ -1967,7 +1992,6 @@ private:
         if (!info.authenticated) return false;
 
         out.user = info.user_id.empty() ? user : info.user_id;
-        out.roles = info.roles;
 
         // Through resolveTenant, NOT the raw header. Taking the header directly
         // bypassed the reserved-label check: a tenant that happened to be named
@@ -1976,6 +2000,17 @@ private:
         // already went through resolveTenant; this one did not.
         out.tenant = webdav::resolveTenant(req.get("X-Tenant", ""), req.getHost());
         if (out.tenant.empty()) out.tenant = "default";
+
+        // S11: the roles of THIS tenant, never the union. info.roles is merged
+        // across every tenant the user is in (collectTenantGroupRoles searches
+        // all of ou=tenants), so an administrator of tenant A who was an
+        // ordinary member of B was tenant_admin in B over Basic — the bug class
+        // fixed for the bearer path in 1.9.17. Same source as the token map
+        // (getRolesByTenant, reserved names already stripped), stripped again
+        // here. EMPTY MEANS NOT A MEMBER: authenticate() refuses it; issueToken
+        // re-picks a tenant the user is in and mints from LDAP afresh.
+        out.roles = fileengine::tenant_roles::rolesInTenant(
+            ldap_->getRolesByTenant(out.user), out.tenant);
 
         // §3.4c: only a `live` tenant admits. Checked HERE as well as at the
         // token mint, because a Basic request never goes through the mint — a
@@ -2953,15 +2988,11 @@ private:
         out.user = claims->optValue<std::string>("sub", std::string());
         out.tenant = activeTenant;
         out.session_jti = claims->optValue<std::string>("jti", std::string());
-        out.roles.clear();
-        Poco::JSON::Object::Ptr rolesObj = claims->getObject("roles");
-        if (rolesObj && !activeTenant.empty() && rolesObj->has(activeTenant)) {
-            Poco::JSON::Array::Ptr arr = rolesObj->getArray(activeTenant);
-            if (arr) {
-                for (size_t i = 0; i < arr->size(); ++i)
-                    out.roles.push_back(arr->getElement<std::string>(i));
-            }
-        }
+        // Reserved names stripped (S1): a token minted before the fix may carry
+        // `system_admin` from a tenant group, and must stop conferring it now,
+        // not at its expiry. Membership is unaffected (tokenTenantMember is key
+        // presence); only rights are removed.
+        out.roles = fileengine::tenant_roles::tokenRolesForTenant(claims, activeTenant);
         out.amr.clear();
         if (auto amrArr = claims->getArray("amr")) {
             for (size_t i = 0; i < amrArr->size(); ++i)
