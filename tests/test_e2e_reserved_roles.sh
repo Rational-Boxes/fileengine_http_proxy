@@ -46,6 +46,8 @@ LDAP_URI="${LDAP_URI:-ldap://localhost:1389}"
 LDAP_BASE="${LDAP_BASE:-dc=rationalboxes,dc=com}"
 LDAP_BIND_DN="${LDAP_BIND_DN:-cn=admin,$LDAP_BASE}"
 LDAP_BIND_PW="${LDAP_BIND_PW:-admin}"
+AUDIT_URL="${AUDIT_URL:-http://localhost:8097}"
+FOREIGN_TENANT="${FOREIGN_TENANT:-someco}"   # a tenant FE_USER is not a member of
 PLANT_DN="cn=system_admin,ou=$FE_TENANT,ou=tenants,$LDAP_BASE"
 
 PASS=0; FAIL=0; FAILED=()
@@ -228,6 +230,19 @@ EOF
         else
             bad "refresh the post-plant session" "no token"
         fi
+
+        # audit_service: a self-made system_admin must not open OTHER tenants'
+        # logs, the global log, or the deployment queue (verified exploitable
+        # on dev before the fix: all 200).
+        a_own=$(code_for -H "Authorization: Bearer $T2" "$AUDIT_URL/v1/audit/query?tenant=$FE_TENANT&limit=1")
+        [ "$a_own" = "200" ] && ok "audit query for own tenant -> 200" \
+            || bad "audit query for own tenant must still work" "got $a_own"
+        for q in "v1/audit/query?tenant=$FOREIGN_TENANT&limit=1" "v1/audit/query?limit=1" \
+                 "v1/audit/export?tenant=$FOREIGN_TENANT" "v1/security/queue" \
+                 "v1/security/rules?tenant=$FOREIGN_TENANT"; do
+            c=$(code_for -H "Authorization: Bearer $T2" "$AUDIT_URL/$q")
+            [ "$c" = "403" ] && ok "audit $q -> 403" || bad "audit $q must be refused" "got $c"
+        done
     fi
 
     who=$(curl -s -u "$FE_USER:$FE_PASS" -H "X-Tenant: $FE_TENANT" "$BASE/v1/whoami")
