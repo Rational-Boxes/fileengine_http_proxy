@@ -27,6 +27,8 @@
 // and the prefix is the thing they agree on.
 
 #include <algorithm>
+#include <cctype>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -37,16 +39,41 @@ namespace tenant_roles {
 //: administration tier. A tenant door must never hand one to the core.
 constexpr const char* kDeploymentRolePrefix = "system_";
 
+//: A role name as LDAP compares a cn (caseIgnoreMatch): surrounding whitespace
+//: dropped, inner runs of whitespace collapsed to one space, case-folded.
+//
+// Mirrors ldap_manager's tenant_access.normalise_role_name. Python casefolds
+// Unicode; ASCII lowercase is enough here because every reserved name is ASCII
+// and a non-ASCII letter cannot fold INTO one of them.
+inline std::string normaliseRoleName(const std::string& name) {
+    std::string out;
+    out.reserve(name.size());
+    bool pendingSpace = false;
+    for (unsigned char c : name) {
+        if (std::isspace(c)) {
+            pendingSpace = !out.empty();
+            continue;
+        }
+        if (pendingSpace) { out.push_back(' '); pendingSpace = false; }
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
 //: Prefix match, deliberately — not membership of a known-role list.
 //
 // A role added to the directory before it is added to any code must still be
 // refused. Matching a list would welcome it for exactly as long as the list
 // lagged, and the lag is measured in releases.
+//
+// Compared on the NORMALISED name: the directory treats `System_Admin` as the
+// same cn as `system_admin`, so a byte prefix let the capitalised spelling past.
 inline bool isDeploymentRole(const std::string& role) {
-    return role.rfind(kDeploymentRolePrefix, 0) == 0;
+    return normaliseRoleName(role).rfind(kDeploymentRolePrefix, 0) == 0;
 }
 
-//: Everything that is not a deployment role, order preserved.
+//: Everything that is not a deployment role, order preserved. Deployment
+//: prefix only — see stripReservedDirectoryRoles for the full tenant rule.
 inline std::vector<std::string> stripDeploymentRoles(const std::vector<std::string>& roles) {
     std::vector<std::string> kept;
     kept.reserve(roles.size());
@@ -54,6 +81,86 @@ inline std::vector<std::string> stripDeploymentRoles(const std::vector<std::stri
         if (!isDeploymentRole(r)) kept.push_back(r);
     }
     return kept;
+}
+
+// ── the reserved-name rule (PLAN_security_and_function_gaps.md S1) ─────────
+//
+// Names only the deployment (`ou=system`) or the core itself may confer. A
+// group with one of these names under a TENANT's ou confers NOTHING: a tenant
+// administrator can create and join groups in their own tenant, so honouring
+// such a name let them make themselves break-glass (`system_admin` bypasses
+// every ACL and the erasure gate in the core) — verified on dev 2026-11-29.
+//
+// `tenant_admin` and `erasure_admin` are DERIVED by the doors from the
+// `administrators` / `erasure_admins` groups (effectiveRoles, AFTER this strip);
+// a group literally carrying the derived name is a forgery.
+// `accountability_reader` is asserted only by the audit service on its own
+// service identity.
+//
+// Mirrors ldap_manager/src/ldap_manager/tenant_access.py (RESERVED_ROLE_PREFIX,
+// CORE_ONLY_ROLES, is_reserved_role_name). The two MUST agree.
+
+//: The names that are reserved outright (beyond the `system_` prefix).
+inline const std::vector<std::string>& coreOnlyRoles() {
+    static const std::vector<std::string> k = {
+        "tenant_admin", "erasure_admin", "accountability_reader"};
+    return k;
+}
+
+//: Whether `name` is one a tenant's directory may never confer.
+inline bool isReservedDirectoryRole(const std::string& name) {
+    const std::string n = normaliseRoleName(name);
+    if (n.empty()) return false;
+    if (n.rfind(kDeploymentRolePrefix, 0) == 0) return true;
+    const auto& core = coreOnlyRoles();
+    return std::find(core.begin(), core.end(), n) != core.end();
+}
+
+//: `roles` without the reserved names, order kept.
+inline std::vector<std::string> stripReservedDirectoryRoles(const std::vector<std::string>& roles) {
+    std::vector<std::string> kept;
+    kept.reserve(roles.size());
+    for (const std::string& r : roles) {
+        if (!isReservedDirectoryRole(r)) kept.push_back(r);
+    }
+    return kept;
+}
+
+//: A {tenant:[roles]} map with every reserved name removed. A tenant whose
+//: roles are ALL reserved is dropped: empty means not a member (as
+//: roles_in_tenant), so a reserved group is not a way into a tenant either.
+inline std::map<std::string, std::vector<std::string>>
+stripReservedByTenant(const std::map<std::string, std::vector<std::string>>& byTenant) {
+    std::map<std::string, std::vector<std::string>> out;
+    for (const auto& kv : byTenant) {
+        auto kept = stripReservedDirectoryRoles(kv.second);
+        if (!kept.empty()) out.emplace(kv.first, std::move(kept));
+    }
+    return out;
+}
+
+//: The caller's roles IN `tenant`, stripped. Empty means NOT A MEMBER.
+//
+// S11: the Basic path used to take the union of every tenant's groups, so a
+// user who was `administrators` in tenant A and an ordinary member of B was
+// tenant_admin in B. Roles are per tenant; never a union.
+inline std::vector<std::string>
+rolesInTenant(const std::map<std::string, std::vector<std::string>>& byTenant,
+              const std::string& tenant) {
+    if (tenant.empty()) return {};
+    auto it = byTenant.find(tenant);
+    if (it == byTenant.end()) return {};
+    return stripReservedDirectoryRoles(it->second);
+}
+
+//: Names the bridge's role API (which writes the core's user_roles) refuses to
+//: touch: the reserved directory names plus the two directory groups the doors
+//: alias INTO core-only roles. Writing any of these into user_roles is a grant
+//: the directory never made.
+inline bool isRoleApiReservedName(const std::string& name) {
+    if (isReservedDirectoryRole(name)) return true;
+    const std::string n = normaliseRoleName(name);
+    return n == "administrators" || n == "erasure_admins";
 }
 
 //: The ONE base a tenant door may search for roles, or empty to refuse.

@@ -78,7 +78,11 @@ chk 403 "$(code -u "$TA_USER:$TA_PASS" -H "Host: $FOREIGN_TENANT.rationalboxes.c
              "$BASE/v1/dirs/$ROOT_UID")" "Basic mkdir into $FOREIGN_TENANT (Host) blocked"
 
 echo "=== cross-tenant must be blocked (Bearer) ==="
-tok=$(curl -s -u "$TA_USER:$TA_PASS" -X POST "$BASE/v1/auth/token" | grep -oE '"token":"[^"]+"' | sed 's/.*"token":"//;s/"//')
+# fe_login completes a 2FA challenge (email code via MailHog) when the user is
+# enrolled; a bare POST /v1/auth/token only gets the challenge for such a user,
+# which read as "could not obtain a token" and hid the Bearer checks.
+. "$(dirname "${BASH_SOURCE[0]}")/lib_login.sh"
+tok="$(fe_login "$TA_USER" "$TA_PASS" "$TA_TENANT" 2>/dev/null)" || tok=""
 if [ -n "$tok" ]; then
     chk 200 "$(code -H "Authorization: Bearer $tok" -H "X-Tenant: $TA_TENANT" "$BASE/v1/whoami")" "Bearer whoami OWN tenant"
     chk 403 "$(code -H "Authorization: Bearer $tok" -H "X-Tenant: $FOREIGN_TENANT" "$BASE/v1/whoami")" "Bearer whoami into $FOREIGN_TENANT"
