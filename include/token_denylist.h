@@ -117,8 +117,6 @@ public:
         std::string password;
         int db = 0;
         std::string key_prefix = "auth:revoked:";
-        // The per-user revocation epoch. Binding name — ldap_manager writes it.
-        std::string user_key_prefix = "auth:revoked_user:";
         // Seconds a verdict is trusted before Redis is asked again. This is the
         // worst-case delay between signing out and the token stopping.
         int cache_ttl = 5;
@@ -127,6 +125,9 @@ public:
         // Bound on the verdict cache, so a flood of distinct jtis cannot grow it
         // without limit. Entries are short-lived; this is a backstop, not a policy.
         std::size_t max_cache_entries = 100000;
+        // The per-user revocation epoch. Binding name — ldap_manager writes it.
+        // Last, so the positional aggregate initialisers above stay valid.
+        std::string user_key_prefix = "auth:revoked_user:";
     };
 
     // Backend seams. Injected so the caching and fail-closed policy — the parts

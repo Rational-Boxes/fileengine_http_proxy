@@ -160,10 +160,13 @@ add_test(NAME security_tests COMMAND security_tests)
 # Built WITHOUT hiredis on purpose: the tests inject the store, so what is
 # exercised is the caching and the fail-closed policy — the parts that decide
 # whether a signed-out token is still honoured — rather than the Redis client.
-add_executable(denylist_tests tests/test_main.cpp tests/test_token_denylist.cpp src/token_denylist.cpp)
+add_executable(denylist_tests tests/test_main.cpp tests/test_token_denylist.cpp
+    tests/test_user_revocation.cpp src/token_denylist.cpp)
 target_include_directories(denylist_tests PRIVATE include)
 target_compile_features(denylist_tests PRIVATE cxx_std_17)
 target_link_libraries(denylist_tests
+    Poco::JSON        # user_revocation.h reads iat/sub from verified claims
+    Poco::Foundation
     Threads::Threads
     GTest::gtest
 )
