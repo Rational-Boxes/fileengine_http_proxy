@@ -533,7 +533,7 @@ private:
             if (segs.size() == 2 && method == "GET")    return getAllRoles(resp, id);
             if (segs.size() == 2 && method == "POST")   return createRole(req, resp, id);
             if (segs.size() == 3 && method == "DELETE") return deleteRole(resp, id, segs[2]);
-            if (segs.size() == 4 && segs[3] == "users" && method == "GET") return getUsersForRole(resp, id, segs[2]);
+            if (segs.size() == 4 && segs[3] == "users" && method == "GET") return getUsersForRole(req, resp, id, segs[2]);
             if (segs.size() == 5 && segs[3] == "users" && method == "PUT")    return assignUserToRole(resp, id, segs[2], segs[4]);
             if (segs.size() == 5 && segs[3] == "users" && method == "DELETE") return removeUserFromRole(resp, id, segs[2], segs[4]);
         }
@@ -1566,7 +1566,18 @@ private:
         else mapError(resp, r.error());
     }
 
+    // The role routes READ from the directory, which is the authority for roles
+    // and membership. The core keeps no role membership of its own (roles
+    // travel on each request), so asking it answered "no roles" / "nobody" —
+    // and its role registry never saw roles created in the directory. Scoped to
+    // the caller's tenant; reserved names are never listed. Only a bridge run
+    // without a directory falls back to the core.
     void getAllRoles(HTTPServerResponse& resp, const AuthIdentity& id) {
+        if (ldap_) {
+            sendJson(resp, HTTPResponse::HTTP_OK,
+                     "{\"roles\":" + jsonArray(ldap_->listRoles(id.tenant)) + "}");
+            return;
+        }
         fileengine_rpc::GetAllRolesRequest rq;
         fillAuth(rq.mutable_auth(), id);
         auto r = grpc_->getAllRoles(rq);
@@ -1599,7 +1610,22 @@ private:
         else mapError(resp, r.error());
     }
 
-    void getUsersForRole(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& role) {
+    // GET /v1/roles/{role}/users[?limit=N] — the people in the role, in this
+    // tenant (1..1000, default 500; "truncated" says there were more).
+    void getUsersForRole(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id,
+                         const std::string& role) {
+        if (ldap_) {
+            int limit = 500;
+            for (const auto& kv : Poco::URI(req.getURI()).getQueryParameters()) {
+                if (kv.first == "limit") { try { limit = std::stoi(kv.second); } catch (...) {} }
+            }
+            if (limit <= 0 || limit > 1000) limit = 500;
+            bool truncated = false;
+            auto users = ldap_->getRoleMembers(id.tenant, role, limit, &truncated);
+            sendJson(resp, HTTPResponse::HTTP_OK, "{\"users\":" + jsonArray(users) +
+                     ",\"truncated\":" + (truncated ? "true" : "false") + "}");
+            return;
+        }
         fileengine_rpc::GetUsersForRoleRequest rq;
         rq.set_role(role);
         fillAuth(rq.mutable_auth(), id);
@@ -1609,7 +1635,18 @@ private:
         sendJson(resp, HTTPResponse::HTTP_OK, "{\"users\":" + jsonArray(v) + "}");
     }
 
+    // GET /v1/users/{user}/roles — that person's roles in THIS tenant, as the
+    // doors resolve them (reserved names dropped, tenant_admin / erasure_admin
+    // derived). [] for someone who is not a member here.
     void getRolesForUser(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& user) {
+        if (ldap_) {
+            auto byTenant = ldap_->getRolesByTenant(user);
+            auto it = byTenant.find(id.tenant);
+            std::vector<std::string> roles;
+            if (it != byTenant.end()) roles = effectiveRoles(it->second);
+            sendJson(resp, HTTPResponse::HTTP_OK, "{\"roles\":" + jsonArray(roles) + "}");
+            return;
+        }
         fileengine_rpc::GetRolesForUserRequest rq;
         rq.set_user(user);
         fillAuth(rq.mutable_auth(), id);

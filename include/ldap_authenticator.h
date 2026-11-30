@@ -84,6 +84,20 @@ public:
     std::vector<std::string> searchRoles(const std::string& tenant,
                                          const std::string& prefix, int limit);
 
+    // The PEOPLE in `role` of `tenant`, as uids: the members of that
+    // groupOfNames under ou=<tenant>,<tenant_base>. The core keeps no role
+    // membership (roles travel on each request), so this — not the core — is
+    // the answer to "who is in this role". Derived names map to their groups
+    // (tenant_admin -> administrators); other reserved names have no members.
+    // Leaves out the bind-DN placeholder, anything outside the user base and
+    // entries that no longer resolve. At most `limit` (1..1000). `truncated`
+    // is set when there were more.
+    std::vector<std::string> getRoleMembers(const std::string& tenant, const std::string& role,
+                                            int limit, bool* truncated = nullptr);
+
+    // Every role (groupOfNames cn) in `tenant`, sorted, reserved names left out.
+    std::vector<std::string> listRoles(const std::string& tenant);
+
     // Resolve EVERY tenant the user has roles in, mapped to their roles in that
     // tenant, by bucketing the user's groupOfNames memberships by the tenant
     // parsed from each group DN. Backs the JWT's {tenant:[roles]} claim.

@@ -1196,3 +1196,110 @@ std::vector<std::string> LDAPAuthenticator::collectTenantGroupRoles(LDAP* ld, co
 }
 
 } // namespace webdav
+namespace webdav {
+
+namespace {
+// One string-valued attribute of an entry ("" when absent).
+std::string firstValue(LDAP* ld, LDAPMessage* e, const char* attr) {
+    std::string out;
+    berval** v = ldap_get_values_len(ld, e, attr);
+    if (v) {
+        if (v[0]) out.assign(v[0]->bv_val, v[0]->bv_len);
+        ldap_value_free_len(v);
+    }
+    return out;
+}
+}  // namespace
+
+std::vector<std::string> LDAPAuthenticator::getRoleMembers(const std::string& tenant,
+                                                           const std::string& role,
+                                                           int limit, bool* truncated) {
+    std::lock_guard<std::mutex> lock(ldap_mutex_);
+    if (truncated) *truncated = false;
+    std::vector<std::string> users;
+    const int cap = (limit > 0 && limit <= 1000) ? limit : 1000;
+    const std::string group = fileengine::tenant_roles::directoryGroupForRole(role);
+    if (tenant.empty() || tenant_base_.empty() || group.empty()) return users;
+
+    LDAP* ld = connectToLDAP();
+    if (!ld) {
+        webdav::errorLog("LDAPAuthenticator::getRoleMembers: failed to connect to LDAP");
+        return users;
+    }
+    const std::string base = "ou=" + tenant + "," + tenant_base_;
+    const std::string filter = "(&(objectClass=groupOfNames)(cn=" + escapeLdapFilterValue(group) + "))";
+    const char* gattrs[] = {"member", nullptr};
+    LDAPMessage* res = nullptr;
+    int rc = ldap_search_s(ld, base.c_str(), LDAP_SCOPE_SUBTREE, filter.c_str(),
+                           const_cast<char**>(gattrs), false, &res);
+    std::vector<std::string> dns;
+    if (rc == LDAP_SUCCESS) {
+        for (LDAPMessage* g = ldap_first_entry(ld, res); g; g = ldap_next_entry(ld, g)) {
+            berval** v = ldap_get_values_len(ld, g, "member");
+            if (!v) continue;
+            for (int i = 0; v[i]; ++i) {
+                std::string dn(v[i]->bv_val, v[i]->bv_len);
+                if (std::find(dns.begin(), dns.end(), dn) == dns.end()) dns.push_back(dn);
+            }
+            ldap_value_free_len(v);
+        }
+    } else if (rc != LDAP_NO_SUCH_OBJECT) {
+        webdav::errorLog("LDAPAuthenticator::getRoleMembers: search failed: " +
+                         std::string(ldap_err2string(rc)));
+    }
+    if (res) ldap_msgfree(res);
+
+    const char* uattrs[] = {"uid", nullptr};
+    for (const std::string& dn : dns) {
+        if (!fileengine::tenant_roles::isPersonMemberDN(dn, user_base_, bind_dn_)) continue;
+        if (static_cast<int>(users.size()) >= cap) {
+            if (truncated) *truncated = true;
+            break;
+        }
+        LDAPMessage* u = nullptr;
+        if (ldap_search_s(ld, dn.c_str(), LDAP_SCOPE_BASE, "(objectClass=*)",
+                          const_cast<char**>(uattrs), false, &u) == LDAP_SUCCESS) {
+            LDAPMessage* e = ldap_first_entry(ld, u);
+            const std::string uid = e ? firstValue(ld, e, "uid") : "";
+            if (!uid.empty() && std::find(users.begin(), users.end(), uid) == users.end())
+                users.push_back(uid);
+        }
+        if (u) ldap_msgfree(u);
+    }
+    ldap_unbind_ext_s(ld, nullptr, nullptr);
+    std::sort(users.begin(), users.end());
+    return users;
+}
+
+std::vector<std::string> LDAPAuthenticator::listRoles(const std::string& tenant) {
+    std::lock_guard<std::mutex> lock(ldap_mutex_);
+    std::vector<std::string> roles;
+    if (tenant.empty() || tenant_base_.empty()) return roles;
+    LDAP* ld = connectToLDAP();
+    if (!ld) {
+        webdav::errorLog("LDAPAuthenticator::listRoles: failed to connect to LDAP");
+        return roles;
+    }
+    const std::string base = "ou=" + tenant + "," + tenant_base_;
+    const char* attrs[] = {"cn", nullptr};
+    LDAPMessage* res = nullptr;
+    int rc = ldap_search_s(ld, base.c_str(), LDAP_SCOPE_SUBTREE, "(objectClass=groupOfNames)",
+                           const_cast<char**>(attrs), false, &res);
+    if (rc == LDAP_SUCCESS) {
+        for (LDAPMessage* e = ldap_first_entry(ld, res); e && roles.size() < 1000;
+             e = ldap_next_entry(ld, e)) {
+            const std::string cn = firstValue(ld, e, "cn");
+            if (cn.empty() || fileengine::tenant_roles::isReservedDirectoryRole(cn)) continue;
+            if (std::find(roles.begin(), roles.end(), cn) == roles.end()) roles.push_back(cn);
+        }
+    } else if (rc != LDAP_NO_SUCH_OBJECT) {
+        webdav::errorLog("LDAPAuthenticator::listRoles: search failed: " +
+                         std::string(ldap_err2string(rc)));
+    }
+    if (res) ldap_msgfree(res);
+    ldap_unbind_ext_s(ld, nullptr, nullptr);
+    std::sort(roles.begin(), roles.end());
+    return roles;
+}
+
+}  // namespace webdav
