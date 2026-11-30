@@ -569,13 +569,21 @@ paths:
   /v1/storage:
     get:
       tags: [admin]
-      summary: Storage usage for the tenant
-      responses: { "200": { description: Usage, content: { application/json: { schema: { $ref: "#/components/schemas/StorageUsage" } } } } }
+      summary: The workspace's own stored content, by class (tenant admins only)
+      description: >
+        Logical bytes (every version, before compression), files and versions,
+        as Active / In the bin / Previews & renditions. Measured the same way
+        as the deployment's usage accounting and cached for about five minutes.
+        Workspaces have no quota, so there is no "available" figure.
+      responses:
+        "200": { description: Usage, content: { application/json: { schema: { $ref: "#/components/schemas/StorageUsage" } } } }
+        "403": { description: Not a tenant administrator }
   /v1/sync:
     post:
       tags: [admin]
-      summary: Trigger object-store synchronization
-      responses: { "204": { description: Triggered } }
+      summary: Retired. Object-store sync runs automatically.
+      deprecated: true
+      responses: { "410": { description: Retired } }
 
 components:
   securitySchemes:
@@ -676,10 +684,16 @@ components:
     RoleList:
       type: object
       properties: { roles: { type: array, items: { type: string } } }
+    StorageClass:
+      type: object
+      properties:
+        bytes: { type: integer }
+        files: { type: integer }
+        versions: { type: integer }
     StorageUsage:
       type: object
       properties:
-        total_space: { type: integer }
-        used_space: { type: integer }
-        available_space: { type: integer }
-        usage_percentage: { type: number }
+        active: { $ref: "#/components/schemas/StorageClass" }
+        deleted: { $ref: "#/components/schemas/StorageClass" }
+        renditions: { $ref: "#/components/schemas/StorageClass" }
+        measured_at: { type: integer, description: Unix seconds }

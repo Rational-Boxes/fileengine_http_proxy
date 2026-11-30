@@ -103,7 +103,7 @@ public:
 
     // The tenant lifecycle state, for the login check (§3.4c). Read-only.
     fileengine_rpc::TenantStateResponse getTenantState(const fileengine_rpc::TenantStateRequest& request);
-    fileengine_rpc::TriggerSyncResponse triggerSync(const fileengine_rpc::TriggerSyncRequest& request);
+    fileengine_rpc::TenantStorageResponse getTenantStorage(const fileengine_rpc::TenantStorageRequest& request);
 
     // Streaming operations (memory-efficient for large files).
     struct DownloadResult { bool success; std::string error; };

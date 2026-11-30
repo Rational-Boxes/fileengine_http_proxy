@@ -308,9 +308,9 @@ fileengine_rpc::TenantStateResponse GRPCClientWrapper::getTenantState(const file
         [&](grpc::ClientContext& c, fileengine_rpc::TenantStateResponse& r) { return stub_->GetTenantState(&c, request, &r); });
 }
 
-fileengine_rpc::TriggerSyncResponse GRPCClientWrapper::triggerSync(const fileengine_rpc::TriggerSyncRequest& request) {
-    return invoke<fileengine_rpc::TriggerSyncResponse>("TriggerSync",
-        [&](grpc::ClientContext& c, fileengine_rpc::TriggerSyncResponse& r) { return stub_->TriggerSync(&c, request, &r); });
+fileengine_rpc::TenantStorageResponse GRPCClientWrapper::getTenantStorage(const fileengine_rpc::TenantStorageRequest& request) {
+    return invoke<fileengine_rpc::TenantStorageResponse>("GetTenantStorage",
+        [&](grpc::ClientContext& c, fileengine_rpc::TenantStorageResponse& r) { return stub_->GetTenantStorage(&c, request, &r); });
 }
 
 // Streaming operations
