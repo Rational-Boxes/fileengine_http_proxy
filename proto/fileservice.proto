@@ -65,7 +65,11 @@ service FileService {
     rpc StreamFileDownload(GetFileRequest) returns (stream GetFileResponse);
 
     // Administrative operations
+    // Host-level: the cache disk of the node, shared by every tenant. For
+    // operators; a tenant's own figures are GetTenantStorage.
     rpc GetStorageUsage(StorageUsageRequest) returns (StorageUsageResponse);
+    // The calling tenant's own stored content, by class (F4).
+    rpc GetTenantStorage(TenantStorageRequest) returns (TenantStorageResponse);
 
     // Tenant lifecycle state, from the global `tenants` registry.
     // PROPOSAL_system_administration_application.md §3.4c.
@@ -105,6 +109,10 @@ service FileService {
     rpc AcknowledgeErasure(AcknowledgeErasureRequest) returns (AcknowledgeErasureResponse);
     // What an auditor is shown: participants, timestamps, outcome.
     rpc GetErasureStatus(GetErasureStatusRequest) returns (GetErasureStatusResponse);
+    // RETIRED (F3): always UNIMPLEMENTED. The object-store sync loop runs on its
+    // own for every tenant; a per-tenant trigger would let any tenant cause
+    // bucket scans for all of them. Kept in the contract so old clients get a
+    // clear status rather than an unknown-method error.
     rpc TriggerSync(TriggerSyncRequest) returns (TriggerSyncResponse);
 
     // The accountability pull surface (PROPOSAL_accountability_record.md §4.3).
@@ -821,6 +829,28 @@ message StorageUsageResponse {
     int64 used_space = 4;               // Used space in bytes
     int64 available_space = 5;          // Available space in bytes
     double usage_percentage = 6;        // Usage percentage
+}
+
+message TenantStorageRequest {
+    AuthenticationContext auth = 1;
+    string tenant = 2;                  // Empty, or the caller's own tenant
+}
+
+// One class of stored content. Logical bytes: the size of every version, before
+// compression or encryption, the same measure the usage accounting bills.
+message TenantStorageClass {
+    int64 bytes = 1;
+    int64 files = 2;
+    int64 versions = 3;
+}
+
+message TenantStorageResponse {
+    bool success = 1;
+    string error = 2;
+    TenantStorageClass active = 3;      // Live files
+    TenantStorageClass deleted = 4;     // In the bin (restorable)
+    TenantStorageClass renditions = 5;  // Previews, markup and other derived files
+    int64 measured_at = 6;              // Unix seconds; figures are cached ~5 min
 }
 
 message PurgeOldVersionsRequest {

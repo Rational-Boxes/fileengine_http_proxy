@@ -1673,28 +1673,34 @@ private:
     // Both admin-only (S3): the core checks only this bridge's own service
     // capability, so without the gate any signed-in member could read the
     // tenant's storage figures and kick a sync.
+    // The caller's own workspace, by class (F4). This used to be the host's
+    // cache disk, which every tenant shares and which says nothing about the
+    // workspace's own content. Tenant admins only (S3).
     void storageUsage(HTTPServerResponse& resp, const AuthIdentity& id) {
         if (!requireTenantAdmin(id, resp)) return;
-        fileengine_rpc::StorageUsageRequest rq;
+        fileengine_rpc::TenantStorageRequest rq;
         rq.set_tenant(id.tenant);
         fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->getStorageUsage(rq);
+        auto r = grpc_->getTenantStorage(rq);
         if (!r.success()) return mapError(resp, r.error());
-        std::string body = "{\"total_space\":" + std::to_string(r.total_space()) +
-                           ",\"used_space\":" + std::to_string(r.used_space()) +
-                           ",\"available_space\":" + std::to_string(r.available_space()) +
-                           ",\"usage_percentage\":" + std::to_string(r.usage_percentage()) + "}";
+        auto cls = [](const fileengine_rpc::TenantStorageClass& c) {
+            return "{\"bytes\":" + std::to_string(c.bytes()) +
+                   ",\"files\":" + std::to_string(c.files()) +
+                   ",\"versions\":" + std::to_string(c.versions()) + "}";
+        };
+        std::string body = "{\"active\":" + cls(r.active()) +
+                           ",\"deleted\":" + cls(r.deleted()) +
+                           ",\"renditions\":" + cls(r.renditions()) +
+                           ",\"measured_at\":" + std::to_string(r.measured_at()) + "}";
         sendJson(resp, HTTPResponse::HTTP_OK, body);
     }
 
+    // Retired (F3). The core never did anything with it; sync runs on its own.
+    // 410 rather than 404 so an old client learns it is gone, not mistyped.
     void triggerSync(HTTPServerResponse& resp, const AuthIdentity& id) {
         if (!requireTenantAdmin(id, resp)) return;
-        fileengine_rpc::TriggerSyncRequest rq;
-        rq.set_tenant(id.tenant);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->triggerSync(rq);
-        if (r.success()) sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
-        else mapError(resp, r.error());
+        sendJson(resp, HTTPResponse::HTTP_GONE,
+                 R"({"error":"sync_retired","detail":"object-store sync runs automatically"})");
     }
 
     // --- OAuth2 login (BFF) ---

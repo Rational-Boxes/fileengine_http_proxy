@@ -373,9 +373,13 @@ fe_cleanup "$WS" dirs
 
 # ---- admin + roles + ACL ----
 echo "[admin + roles + ACL]"
-grep -q 'total_space' <<<"$(curl -s "${A[@]}" "$BASE/v1/storage")" && ok "GET /v1/storage" || bad "storage"
+# F4: the workspace's own content by class, not the host disk.
+st=$(curl -s "${A[@]}" "$BASE/v1/storage")
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert all(k in d and {"bytes","files","versions"}<=d[k].keys() for k in ("active","deleted","renditions")); assert "total_space" not in d and d["measured_at"]>0' "$st" \
+  && ok "GET /v1/storage -> active/deleted/renditions" || bad "storage" "$st"
+# F3: retired.
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X POST "$BASE/v1/sync")
-[ "$code" = "204" ] && ok "POST /v1/sync -> 204" || bad "sync" "got $code"
+[ "$code" = "410" ] && ok "POST /v1/sync -> 410 (retired)" || bad "sync must be 410" "got $code"
 
 ROLE="hbrole_$(date +%s)"
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X POST "$BASE/v1/roles" -d "{\"role\":\"$ROLE\"}")

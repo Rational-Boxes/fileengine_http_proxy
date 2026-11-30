@@ -291,6 +291,19 @@ code=$(code_for -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $FE_TENANT" "$BA
 [ "$code" != "403" ] && ok "GET /v1/storage as tenant admin -> $code (not refused)" \
                      || bad "GET /v1/storage as tenant admin must not be 403" "got $code"
 
+# ---- 5. F4: storage is the workspace's own content; F3: sync is retired -----
+echo "[F3/F4] /v1/storage reports this workspace by class; /v1/sync is gone"
+st=$(curl -s -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $FE_TENANT" "$BASE/v1/storage")
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert all({"bytes","files","versions"}<=d[k].keys() for k in ("active","deleted","renditions")); assert "total_space" not in d and "available_space" not in d; assert d["measured_at"]>0' "$st" \
+    && ok "GET /v1/storage -> active/deleted/renditions, no host-disk figures" \
+    || bad "GET /v1/storage shape" "$st"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["active"]["files"]>0 and d["active"]["bytes"]>0' "$st" \
+    && ok "the workspace has measured active content" \
+    || bad "active content should be non-zero on the dev fixture" "$st"
+code=$(code_for -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $FE_TENANT" -X POST "$BASE/v1/sync")
+[ "$code" = "410" ] && ok "POST /v1/sync as tenant admin -> 410 (retired)" \
+                    || bad "POST /v1/sync must be 410" "got $code"
+
 echo "----------------------------------------------------------"
 echo " passed: $PASS   failed: $FAIL"
 for f in "${FAILED[@]}"; do echo "   - $f"; done
