@@ -920,6 +920,13 @@ private:
                                               : HTTPResponse::HTTP_OK);
             resp.setContentType(ctype);
             resp.set("Accept-Ranges", "bytes");
+            // How the core served this read: "seek" reads only the window,
+            // "scan" reads up to it or the whole version (older storage).
+            // The PDF viewer streams by ranges only on "seek"; on "scan" each
+            // range would cost a whole-file read, worse than one download.
+            if (!f.range_method().empty() &&
+                (f.range_method() == "seek" || f.range_method() == "scan"))
+                resp.set("X-Range-Method", f.range_method());
             if (!plan.content_range.empty()) resp.set("Content-Range", plan.content_range);
             if (plan.length >= 0) resp.setContentLength(plan.length);
             os = &resp.send();

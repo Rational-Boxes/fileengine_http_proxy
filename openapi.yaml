@@ -349,6 +349,10 @@ paths:
         bytes than declared, fewer, or a failure mid-body — the connection is
         reset rather than finished, so a client sees a failed transfer, never a
         complete-looking short file.
+        X-Range-Method says how the core served the read: `seek` reads only the
+        requested window (storage v2), `scan` reads up to it or the whole version
+        (older storage), so many small ranges of a `scan` file cost far more than
+        one full download.
       parameters:
         - name: Range
           in: header
@@ -356,7 +360,11 @@ paths:
           description: "e.g. bytes=0-1023"
       responses:
         "200": { description: Full content, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
-        "206": { description: Partial content, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        "206":
+          description: Partial content
+          headers:
+            X-Range-Method: { schema: { type: string, enum: [seek, scan] } }
+          content: { application/octet-stream: { schema: { type: string, format: binary } } }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
     put:
