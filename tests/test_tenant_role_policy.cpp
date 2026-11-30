@@ -260,3 +260,38 @@ TEST(ReservedDirectoryRole, TheRoleApiRefusesReservedNamesPlusTheAliasedGroups) 
         EXPECT_FALSE(isRoleApiReservedName(name)) << name;
     }
 }
+
+// ── listing a role's members (GET /v1/roles/{role}/users) ────────────────────
+
+TEST(TenantRolePolicy, ARoleNameNamesItsOwnGroup) {
+    using fileengine::tenant_roles::directoryGroupForRole;
+    EXPECT_EQ(directoryGroupForRole("engineering"), "engineering");
+    EXPECT_EQ(directoryGroupForRole("  Engineering  "), "engineering");
+}
+
+TEST(TenantRolePolicy, DerivedNamesListTheGroupsTheyComeFrom) {
+    using fileengine::tenant_roles::directoryGroupForRole;
+    EXPECT_EQ(directoryGroupForRole("tenant_admin"), "administrators");
+    EXPECT_EQ(directoryGroupForRole("erasure_admin"), "erasure_admins");
+}
+
+TEST(TenantRolePolicy, OtherReservedNamesHaveNoMembers) {
+    using fileengine::tenant_roles::directoryGroupForRole;
+    EXPECT_EQ(directoryGroupForRole("system_admin"), "");
+    EXPECT_EQ(directoryGroupForRole("System_Owner"), "");
+    EXPECT_EQ(directoryGroupForRole("accountability_reader"), "");
+    EXPECT_EQ(directoryGroupForRole(""), "");
+}
+
+TEST(TenantRolePolicy, OnlyPeopleUnderTheUserBaseAreListed) {
+    using fileengine::tenant_roles::isPersonMemberDN;
+    const std::string base = "ou=users,dc=x", bind = "cn=admin,dc=x";
+    EXPECT_TRUE(isPersonMemberDN("uid=ann,ou=users,dc=x", base, bind));
+    EXPECT_TRUE(isPersonMemberDN("UID=Ann,OU=Users,DC=X", base, bind));   // DNs compare case-insensitively
+    EXPECT_FALSE(isPersonMemberDN("cn=admin,dc=x", base, bind));          // the groupOfNames placeholder
+    EXPECT_FALSE(isPersonMemberDN("uid=svc-csai,ou=services,dc=x", base, bind));  // a machine account
+    EXPECT_FALSE(isPersonMemberDN("uid=eve,ou=users,dc=xx", base, bind));  // a look-alike suffix
+    EXPECT_FALSE(isPersonMemberDN("uid=eve,xou=users,dc=x", base, bind));  // not at an RDN boundary
+    EXPECT_FALSE(isPersonMemberDN("ou=users,dc=x", base, bind));           // the base itself
+    EXPECT_FALSE(isPersonMemberDN("", base, bind));
+}

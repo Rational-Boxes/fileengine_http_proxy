@@ -508,7 +508,11 @@ paths:
   /v1/roles:
     get:
       tags: [roles]
-      summary: List all roles
+      summary: List the roles in this tenant
+      description: >
+        From the directory, the authority for roles: every group in the caller's
+        tenant, sorted. Reserved names (system_*, the derived tenant_admin /
+        erasure_admin) are never listed.
       responses: { "200": { description: Roles, content: { application/json: { schema: { $ref: "#/components/schemas/RoleList" } } } } }
     post:
       tags: [roles]
@@ -527,8 +531,26 @@ paths:
     parameters: [ { name: role, in: path, required: true, schema: { type: string } } ]
     get:
       tags: [roles]
-      summary: List users in a role
-      responses: { "200": { description: Users, content: { application/json: { schema: { type: object, properties: { users: { type: array, items: { type: string } } } } } } } }
+      summary: List the people in a role, in this tenant
+      description: >
+        Read from the directory — the members of that group in the caller's
+        tenant, as uids. The core keeps no role membership (roles travel on each
+        request), so it is never the source. tenant_admin lists the
+        administrators group and erasure_admin the erasure_admins group; other
+        reserved names have no members. Machine accounts and the group's
+        placeholder entry are left out.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 500 } }
+      responses:
+        "200":
+          description: Users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: array, items: { type: string } }
+                  truncated: { type: boolean, description: "There were more than `limit`." }
   /v1/roles/{role}/users/{user}:
     parameters:
       - { name: role, in: path, required: true, schema: { type: string } }
@@ -545,7 +567,11 @@ paths:
     parameters: [ { name: user, in: path, required: true, schema: { type: string } } ]
     get:
       tags: [roles]
-      summary: List a user's roles
+      summary: List a user's roles in this tenant
+      description: >
+        From the directory, as the doors resolve them: reserved names dropped,
+        tenant_admin / erasure_admin derived from administrators /
+        erasure_admins. Empty for someone who is not a member of the tenant.
       responses: { "200": { description: Roles, content: { application/json: { schema: { $ref: "#/components/schemas/RoleList" } } } } }
 
   /v1/principals:

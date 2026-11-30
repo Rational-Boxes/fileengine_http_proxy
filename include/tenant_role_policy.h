@@ -126,6 +126,36 @@ inline std::vector<std::string> stripReservedDirectoryRoles(const std::vector<st
     return kept;
 }
 
+//: The directory group a role NAME refers to when listing its members, or ""
+//: when it has none. The derived names stand for the groups they come from
+//: (tenant_admin -> administrators, erasure_admin -> erasure_admins); any other
+//: reserved name confers nothing in a tenant, so it has no members. Normalised
+//: the way LDAP compares a cn.
+inline std::string directoryGroupForRole(const std::string& role) {
+    const std::string n = normaliseRoleName(role);
+    if (n == "tenant_admin") return "administrators";
+    if (n == "erasure_admin") return "erasure_admins";
+    if (n.empty() || isReservedDirectoryRole(n)) return "";
+    return n;
+}
+
+//: Whether a group's `member` DN is a PERSON to list: under the user base, and
+//: not the bind-DN placeholder a groupOfNames needs to exist. Machine accounts
+//: live outside the user base (ou=services), so they fail the first test.
+//: Compared case-insensitively, as DNs are.
+inline bool isPersonMemberDN(const std::string& dn, const std::string& user_base,
+                             const std::string& bind_dn) {
+    auto lower = [](std::string v) {
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    const std::string d = lower(dn), base = lower(user_base);
+    if (d.empty() || base.empty() || d == lower(bind_dn)) return false;
+    if (d.size() <= base.size() + 1) return false;
+    return d.compare(d.size() - base.size(), base.size(), base) == 0 &&
+           d[d.size() - base.size() - 1] == ',';
+}
+
 //: A {tenant:[roles]} map with every reserved name removed. A tenant whose
 //: roles are ALL reserved is dropped: empty means not a member (as
 //: roles_in_tenant), so a reserved group is not a way into a tenant either.
