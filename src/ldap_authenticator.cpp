@@ -430,10 +430,12 @@ std::vector<std::string> LDAPAuthenticator::getTenantsForUser(const std::string&
     }
 
     // 2. Find every group under the tenant base the user is a member of, and map
-    // each matched group DN back to its owning tenant. The DN is LDAP-sourced
-    // (not user input), so it is safe to embed directly in the filter.
-    std::string member_filter = "(|(member=" + user_dn + ")(uniqueMember=" + user_dn + ")"
-                                "(memberUid=" + (uid.empty() ? username : uid) + "))";
+    // each matched group DN back to its owning tenant. The DN comes from the
+    // directory, but it is still a filter VALUE: a DN carrying an escaped
+    // comma (a backslash) or a '*' would otherwise be misread.
+    const std::string edn = escapeLdapFilterValue(user_dn);
+    std::string member_filter = "(|(member=" + edn + ")(uniqueMember=" + edn + ")"
+                                "(memberUid=" + escapeLdapFilterValue(uid.empty() ? username : uid) + "))";
     rc = ldap_search_s(ld, tenant_base_.c_str(), LDAP_SCOPE_SUBTREE,
                        member_filter.c_str(), nullptr, false, &result);
     if (rc == LDAP_SUCCESS) {
@@ -625,7 +627,7 @@ LDAPAuthenticator::getRolesByTenant(const std::string& username) {
 
     // Every groupOfNames the user is a member of, under the tenant base. Bucket
     // the role (cn) by the tenant parsed from each group's DN.
-    std::string gfilter = "(&(objectClass=groupOfNames)(member=" + user_dn + "))";
+    std::string gfilter = "(&(objectClass=groupOfNames)(member=" + escapeLdapFilterValue(user_dn) + "))";
     LDAPMessage* groups = nullptr;
     const char* attrs[] = {"cn", nullptr};
     rc = ldap_search_s(ld, tenant_base_.c_str(), LDAP_SCOPE_SUBTREE,
@@ -733,7 +735,7 @@ std::vector<std::string> LDAPAuthenticator::collectTenantGroupRoles(LDAP* ld, co
 
     // Search for groupOfNames entities the user belongs to
     // Using member attribute to find groups that contain this user
-    std::string search_filter = "(&(objectClass=groupOfNames)(member=" + user_dn + "))";
+    std::string search_filter = "(&(objectClass=groupOfNames)(member=" + escapeLdapFilterValue(user_dn) + "))";
     webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: Starting group search for user: " + std::string(user_dn));
     webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: Tenant base: '" + tenant_base_ + "'");
     webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: LDAP domain: '" + ldap_domain_ + "'");
@@ -903,7 +905,7 @@ std::vector<std::string> LDAPAuthenticator::collectTenantGroupRoles(LDAP* ld, co
     // If we didn't find any roles from any base, try a broader search
     if (roles.empty()) {
         // Try searching with a more generic filter that might catch different group types
-        std::string alt_search_filter = "(member=" + user_dn + ")";
+        std::string alt_search_filter = "(member=" + escapeLdapFilterValue(user_dn) + ")";
         webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: Trying alternative search with filter: '" + alt_search_filter + "'");
 
         // Specifically try the known location again with the broader filter
@@ -1036,7 +1038,8 @@ std::vector<std::string> LDAPAuthenticator::collectTenantGroupRoles(LDAP* ld, co
         }
 
         // Try searching for groups using member/uniqueMember attribute instead of member
-        std::string alt_search_filter2 = "(|(member=" + user_dn + ")(uniqueMember=" + user_dn + ")(memberUid=" + extracted_username + "))";
+        const std::string edn2 = escapeLdapFilterValue(user_dn);
+        std::string alt_search_filter2 = "(|(member=" + edn2 + ")(uniqueMember=" + edn2 + ")(memberUid=" + escapeLdapFilterValue(extracted_username) + "))";
         std::string search_base2 = "ou=default,ou=tenants," + ldap_domain_;
 
         webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: Trying alternative filter: " + alt_search_filter2 + " in base: " + search_base2);
