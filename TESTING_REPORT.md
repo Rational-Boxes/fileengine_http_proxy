@@ -210,6 +210,43 @@ Counts after: ctest `-LE stress` 9/9 (the 3 `known_bug_*` entries removed), fuzz
 Fuzz also passes at `FUZZ_ITERATIONS=1000` with seeds 1, 42 and 777.
 `tests/check_zip_stream.sh` (python, 7-Zip, Java readers) passes.
 
+### Resolved by decision (2026-12-30): one tenant-name rule for every tenant input
+
+Decision 1: a tenant name taken from a request is valid only if, lower-cased, it fully
+matches `[a-z0-9_]+` (the console's `TENANT_ID` rule, as webdav_bridge applies it).
+Commit `bec9bb8`.
+
+| input | before | now | where |
+|---|---|---|---|
+| Host label | any first `-` segment of the first label: `x,ou=other.example.com` gave tenant `x,ou=other` | lower-cased, must match the rule, else no tenant (`default`), exactly as for an empty/IPv4 label | `src/utils.cpp` `extractTenantFromHostname` -> new `normalizeTenantName` |
+| `X-Tenant` header | any non-reserved value honoured verbatim (Basic, OAuth start, service-key mint); the bearer path took the raw header | lower-cased; a header outside the rule is **400 `{"error":"invalid tenant","code":"invalid_tenant"}`** for every `/v1` route, before any credential is read. Never passed through, never replaced by the host's tenant. Defence in depth: `resolveTenant` answers `""` (its only empty answer) and the bearer, Basic, OAuth-start and service-key paths each refuse that | `src/utils.cpp` `isMalformedTenantHeader` / `resolveTenant`; `src/http_server.cpp` `handleV1`, `authenticate`, `authenticateBasic`, `oauthStart`, `issueServiceKeyToken` |
+| reserved header (`login`, `www`, any case) | ignored (host resolution) on Basic/OAuth/key paths; bearer path 403 not a member | unchanged | |
+| integration assertion `tenant` claim | minted into the session (`service` tokens) unchecked | lower-cased; outside the rule the assertion is refused (`401 invalid_grant`, "assertion tenant is not a tenant name") | `src/assertion_verify.cpp` |
+
+400 rather than "default" for the header: the bridge already answers "default" only when
+no tenant was named (the host carries none). An explicit `X-Tenant` is a choice, and
+serving another tenant than the one asked for is not failing closed; a malformed one is
+a syntax error, so 400 and not the 403 used for a well-formed tenant the caller is not a
+member of. There is no other tenant query/body field in this door (tenant ids elsewhere
+come from signed tokens, tickets and hand-off codes minted by the bridge itself).
+
+Tests: `TenantNameRule.*` (http_tests, 3 new), `AssertionVerify.TenantClaimMustBeATenantName`
+(a fresh RS256 keypair; assertions with tenant `x,ou=other` and `ACME`), fuzz:
+`Fuzz.HostnameTenantRefusesEveryByteOutsideTheRule` (new: a random byte 0..255 inserted
+into a label; the oracle predicts the exact answer), and the two existing tenant
+properties now assert the rule (and that a malformed header answers `""`; renamed
+`Fuzz.ResolveTenantNeverHonoursAReservedNameAndAnswersEmptyOnlyForAMalformedHeader`).
+Mutants M27 (rule check), M28 (host path bypasses the rule), M29 (malformed header falls
+back to `default`), M30 (assertion claim unchecked): **30 killed, 0 survived** over the
+whole harness. Counts: ctest 9/9 (+ `load_stress` skip), http 59, assertion 13, fuzz 27,
+security 110, zip 13, denylist 40, oidc 9; fuzz passes at the default and at
+`FUZZ_ITERATIONS=1000` with seeds 20261230, 1 and 7. `tests/test_oauth.sh` 14/14.
+Checked by hand against a throwaway bridge on :8399 (no core, unreachable LDAP): an
+`X-Tenant` of `x,ou=other`, `acme-drive` or `a b` gets 400 `invalid_tenant` on
+`/v1/auth/token` and `/v1/files`; `ACME`, `acme` and `login` reach authentication (401);
+`Host: x,ou=other.example.com` reaches authentication on the default tenant (401). The
+handler-level refusals have no hermetic test (no in-process handler harness, section 5).
+
 ### Integration runs (infra up 2026-12-30: Postgres :5434, LDAP :1389, Redis :6379, MinIO :9000)
 
 - `tests/test_oauth.sh`: 14/14 pass. Its own bridge on :8397 + mock IdP on :8398, torn
@@ -231,22 +268,20 @@ Fuzz also passes at `FUZZ_ITERATIONS=1000` with seeds 1, 42 and 777.
   (`LOGIN_SUBDOMAIN`, `FILEENGINE_JWT_SECRET`). Check both values in production before
   deploying. (Skipping a bad entry was rejected: for `INTEGRATION_ALLOWED_IPS`, an empty
   list means "no restriction", so skipping could fail open.)
+- **Tenant names (decision 1).** An `X-Tenant` header that is not `[a-z0-9_]` once
+  lower-cased (e.g. contains `-`, `.`, space, `,`, `=`) is now **400 `invalid_tenant`**
+  on every `/v1` route; before, it was honoured verbatim. An upper-case header now
+  selects the lower-case tenant (before: 403 not a member). A Host label outside the
+  rule now resolves to the `default` tenant. An integration assertion with such a
+  `tenant` claim is refused. Check that no client (SPA, CLI, SDK, desktop sync,
+  integrations) sends an `X-Tenant` or tenant claim outside the rule; console tenant
+  ids already cannot contain anything else.
 - A folder ZIP containing a path over 65,535 bytes used to be corrupt; it now omits that
   member and lists it under the archive's report entry.
 
 ### Decisions needed
 
-- **Tenant label rule.** The webdav_bridge report (and the fix brief) say http_bridge
-  accepts only plain `[a-z0-9_]` tenant labels. It does not: `extractTenantFromHostname`
-  only drops the port, splits on `-`, and refuses empty, reserved and all-digit labels,
-  so `x,ou=other.example.com` yields tenant `x,ou=other` here too; `resolveTenant` also
-  honours any non-reserved `X-Tenant` header verbatim. webdav_bridge now applies the
-  strict rule (case-folded, `[a-z0-9_]`, else the default tenant). Options: (a) apply
-  the same rule to both the host label and `X-Tenant` here (recommended: same rule in
-  both doors, and the console already forbids anything else in tenant ids); (b) leave
-  http_bridge as is. Not changed here because it changes tenant resolution on the main
-  door (an `X-Tenant` with upper case or other bytes would stop being honoured) and the
-  brief named only webdav for it.
+- None open. The tenant label rule was decided on 2026-12-30 (see below).
 
 ### Still open
 
