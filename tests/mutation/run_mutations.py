@@ -97,6 +97,15 @@ CASES = [
      "fuzz_tests", "Fuzz.ZipEntryPathOver65535BytesIsRefused", "a >65535-byte entry name is written (corrupt archive)"),
     ("M26", "src/utils.cpp", "std::isxdigit(static_cast<unsigned char>(encoded[i + 2]))) {", "true) {",
      "fuzz_tests", "Fuzz.UrlDecodeKeepsInvalidEscapesLiterally", "urlDecode invents a byte for \"%1z\""),
+    ("M27", "src/utils.cpp", "if (l.empty() || l.find_first_not_of(\"abcdefghijklmnopqrstuvwxyz0123456789_\") != std::string::npos)",
+     "if (l.empty())", "fuzz_tests", "Fuzz.HostnameTenant*:Fuzz.ResolveTenant*",
+     "a DN-special Host label / X-Tenant becomes a tenant"),
+    ("M28", "src/utils.cpp", "return normalizeTenantName(subdomain);", "return subdomain;",
+     "http_tests", "TenantNameRule.*", "the Host label bypasses the rule (DN specials, upper case pass through)"),
+    ("M29", "src/utils.cpp", "if (named.empty()) return \"\";", "if (named.empty()) return \"default\";",
+     "fuzz_tests", "Fuzz.ResolveTenant*", "a malformed X-Tenant silently becomes the host's tenant"),
+    ("M30", "src/assertion_verify.cpp", "if (!raw_tenant.empty() && tenant.empty()) {", "if (false) {",
+     "assertion_tests", "AssertionVerify.TenantClaim*", "a malformed assertion tenant claim is accepted"),
 ]
 
 

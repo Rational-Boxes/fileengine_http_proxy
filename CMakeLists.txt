@@ -186,13 +186,16 @@ target_link_libraries(oidc_tests
 add_test(NAME oidc_tests COMMAND oidc_tests)
 
 # --- integration-assertion (RFC 7523; RS256/ES256 vs imported PEM key) suite ---
-add_executable(assertion_tests tests/test_main.cpp tests/test_assertion_verify.cpp src/assertion_verify.cpp)
+add_executable(assertion_tests tests/test_main.cpp tests/test_assertion_verify.cpp src/assertion_verify.cpp
+               src/utils.cpp)  # the tenant-name rule (webdav::normalizeTenantName)
 target_include_directories(assertion_tests PRIVATE include)
 target_compile_features(assertion_tests PRIVATE cxx_std_17)
 target_link_libraries(assertion_tests
     Poco::JSON
+    Poco::Net
     Poco::Crypto      # OpenSSL EVP/RSA/ECDSA for assertion signature verification
     Poco::Foundation
+    ZLIB::ZLIB
     Threads::Threads
     GTest::gtest
 )

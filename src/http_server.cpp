@@ -363,6 +363,12 @@ private:
     void handleV1(HTTPServerRequest& req, HTTPServerResponse& resp, const std::string& path) {
         std::string method = req.getMethod();
 
+        // An explicit X-Tenant that is not a tenant name ([a-z0-9_] once
+        // lower-cased, the console's tenant-id rule) is refused for every route,
+        // before any credential is looked at: it is never passed through and
+        // never silently swapped for the host's tenant.
+        if (webdav::isMalformedTenantHeader(req.get("X-Tenant", ""))) return invalidTenant(resp);
+
         // Token endpoint: issue via Basic, revoke via Bearer. Handled before the
         // general authenticate() so issuing a token needs no existing token.
         if (path == "/v1/auth/token") {
@@ -1788,6 +1794,7 @@ private:
         st.code_verifier = verifier;
         st.nonce = nonce;
         st.tenant = resolveTenant(req);
+        if (st.tenant.empty()) return invalidTenant(resp);  // malformed X-Tenant
         st.return_to = return_to;
         std::string state = oauth_states_->create(std::move(st));
 
@@ -1898,6 +1905,12 @@ private:
         return rolesObj && rolesObj->has(tenant);
     }
 
+    void invalidTenant(HTTPServerResponse& resp) {
+        webdav::debugLog("request: refused a malformed X-Tenant header");
+        sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST,
+                 R"({"error":"invalid tenant","code":"invalid_tenant"})");
+    }
+
     void forbidTenant(HTTPServerResponse& resp, const std::string& tenant) {
         webdav::debugLog("authenticate: tenant membership denied for '" + tenant + "'");
         sendJson(resp, HTTPResponse::HTTP_FORBIDDEN,
@@ -1968,7 +1981,16 @@ private:
             // token's default `tenant` claim is used.
             std::string activeTenant = claims->optValue<std::string>("tenant", std::string());
             std::string xt = req.get("X-Tenant", "");
-            if (!xt.empty()) activeTenant = xt;
+            if (!xt.empty()) {
+                // Same tenant-name rule as every other tenant input (lower-cased,
+                // [a-z0-9_]); a reserved name stays as it was (refused below as
+                // not a member). handleV1 already refused a malformed header.
+                activeTenant = webdav::normalizeTenantName(xt);
+                if (activeTenant.empty()) {
+                    invalidTenant(resp);
+                    return false;
+                }
+            }
             // Per-user revocation epoch (suspend contract, Phase 2 §2): the tenant
             // asked about is the one this request ACTS in. Before the membership
             // check — the token's roles map still names the tenant the suspension
@@ -2060,7 +2082,13 @@ private:
         // exactly what reserving the label exists to prevent. The bearer path
         // already went through resolveTenant; this one did not.
         out.tenant = webdav::resolveTenant(req.get("X-Tenant", ""), req.getHost());
-        if (out.tenant.empty()) out.tenant = "default";
+        if (out.tenant.empty()) {
+            // A malformed X-Tenant (handleV1 answers it with 400 first). Never
+            // fall back to "default": the caller asked for a tenant explicitly.
+            out.tenantRefusalCode = "invalid_tenant";
+            out.tenantRefusalReason = "invalid tenant";
+            return false;
+        }
 
         // S11: the roles of THIS tenant, never the union. info.roles is merged
         // across every tenant the user is in (collectTenantGroupRoles searches
@@ -3433,8 +3461,8 @@ private:
         // The tenant is the one addressed (X-Tenant > host), and the key must be
         // bound to exactly that tenant — no "fall back to another of the user's
         // tenants" as the password path does: the key is the tenant decision.
-        std::string tenant = webdav::resolveTenant(req.get("X-Tenant", ""), req.getHost());
-        if (tenant.empty()) tenant = "default";
+        const std::string tenant = webdav::resolveTenant(req.get("X-Tenant", ""), req.getHost());
+        if (tenant.empty()) return invalidTenant(resp);  // malformed X-Tenant
         {
             std::string code, reason;
             if (!tenantAdmits(tenant, code, reason)) {

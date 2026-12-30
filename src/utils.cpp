@@ -246,7 +246,23 @@ std::string extractTenantFromHostname(const std::string& hostname) {
         return "";
     }
 
-    return subdomain;  // tenant = first hyphen-delimited segment of the label
+    // Only a plain [a-z0-9_] label names a tenant: the console's tenant-id
+    // rule. The tenant reaches an LDAP DN, the core and ldap_manager, so any
+    // other byte (DN specials ',' '=' '+', '\\', NUL, space) fails closed to
+    // "no tenant" (the default tenant) instead of being passed through. DNS is
+    // case-insensitive, so "ACME" is lower-cased to tenant "acme" here.
+    return normalizeTenantName(subdomain);  // tenant = first hyphen-delimited segment
+}
+
+std::string normalizeTenantName(const std::string& name) {
+    const std::string l = lowered(name);
+    if (l.empty() || l.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos)
+        return "";
+    return l;
+}
+
+bool isMalformedTenantHeader(const std::string& x_tenant_header) {
+    return !x_tenant_header.empty() && normalizeTenantName(x_tenant_header).empty();
 }
 
 std::string resolveTenant(const std::string& x_tenant_header, const std::string& host) {
@@ -255,8 +271,16 @@ std::string resolveTenant(const std::string& x_tenant_header, const std::string&
     // reservation bypassable by sending the header directly. A reserved header
     // is IGNORED rather than honoured, falling through to normal host
     // resolution — the same as if it had not been sent.
-    if (!x_tenant_header.empty() && !isReservedTenantLabel(x_tenant_header))
-        return x_tenant_header;
+    //
+    // A header that is not a tenant name at all (anything but [a-z0-9_] once
+    // lower-cased) answers "" and the caller refuses the request with 400: it
+    // was an explicit choice, so it must neither be passed through nor quietly
+    // replaced by the host's tenant.
+    if (!x_tenant_header.empty()) {
+        const std::string named = normalizeTenantName(x_tenant_header);
+        if (named.empty()) return "";
+        if (!isReservedTenantLabel(named)) return named;
+    }
     std::string t = extractTenantFromHostname(host);
     return t.empty() ? "default" : t;
 }

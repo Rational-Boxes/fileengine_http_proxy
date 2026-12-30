@@ -73,6 +73,44 @@ TEST(ResolveTenant, FallsBackToDefault) {
     EXPECT_EQ(resolveTenant("", ""), "default");               // no host
 }
 
+// --- the tenant-name rule ([a-z0-9_], lower-cased) -------------------------
+//
+// One rule for every tenant taken from a request (the console's tenant-id
+// rule). A Host label that breaks it is "no tenant" (-> default); an explicit
+// X-Tenant that breaks it resolves to "" and the door answers 400.
+
+TEST(TenantNameRule, OnlyPlainLowerCaseNamesAreTenants) {
+    EXPECT_EQ(normalizeTenantName("acme"), "acme");
+    EXPECT_EQ(normalizeTenantName("acme_2"), "acme_2");
+    EXPECT_EQ(normalizeTenantName("ACME"), "acme");     // case variant: lower-cased
+    EXPECT_EQ(normalizeTenantName(""), "");
+    for (const std::string& bad : std::vector<std::string>{"x,ou=other", "a=b", "a+b", "a b", "a\\5c", "acme-drive", "acme.x",
+                                  std::string("a\0b", 3), "caf\xc3\xa9", " acme", "acme\n"})
+        EXPECT_EQ(normalizeTenantName(bad), "") << bad;
+}
+
+TEST(TenantNameRule, HostLabelOutsideTheRuleIsNoTenant) {
+    EXPECT_EQ(extractTenantFromHostname("x,ou=other.example.com"), "");
+    EXPECT_EQ(extractTenantFromHostname("a+b.example.com"), "");
+    EXPECT_EQ(extractTenantFromHostname(std::string("a\0b.example.com", 15)), "");
+    EXPECT_EQ(extractTenantFromHostname("ACME.example.com"), "acme");
+    EXPECT_EQ(extractTenantFromHostname("ACME-Drive.example.com:8088"), "acme");
+    EXPECT_EQ(extractTenantFromHostname("WWW.example.com"), "");
+    EXPECT_EQ(resolveTenant("", "x,ou=other.example.com"), "default");
+}
+
+TEST(TenantNameRule, MalformedHeaderIsRefusedNotPassedThrough) {
+    for (const std::string& bad : std::vector<std::string>{"x,ou=other", "acme-drive", "a b", "acme\r\nX: y", std::string("a\0b", 3)}) {
+        EXPECT_TRUE(isMalformedTenantHeader(bad)) << bad;
+        EXPECT_EQ(resolveTenant(bad, "acme.example.com"), "") << bad;  // never the host's tenant either
+        EXPECT_EQ(resolveTenant(bad, "localhost"), "") << bad;         // nor "default"
+    }
+    EXPECT_FALSE(isMalformedTenantHeader(""));
+    EXPECT_FALSE(isMalformedTenantHeader("acme"));
+    EXPECT_FALSE(isMalformedTenantHeader("Login"));  // reserved, but well-formed: still ignored
+    EXPECT_EQ(resolveTenant("ACME", "other.example.com"), "acme");
+}
+
 // --- reserved tenant labels ----------------------------------------------
 
 TEST(ReservedTenantLabel, TheLabelIsConfigurable) {

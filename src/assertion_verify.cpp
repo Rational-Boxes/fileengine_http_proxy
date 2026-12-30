@@ -16,6 +16,7 @@
 #include "assertion_verify.h"
 
 #include "jwt.h"  // jwt::b64urlDecode
+#include "utils.h"  // webdav::normalizeTenantName
 
 #include <ctime>
 
@@ -215,9 +216,19 @@ bool verifyIntegrationAssertion(const std::string& assertion,
         return false;
     }
 
+    // The tenant claim obeys the same tenant-name rule as a Host label or an
+    // X-Tenant header (lower-cased, [a-z0-9_]): it is minted into a session and
+    // sent to the core, so anything else is refused rather than passed through.
+    const std::string raw_tenant = strField(claims, "tenant");
+    const std::string tenant = raw_tenant.empty() ? std::string() : webdav::normalizeTenantName(raw_tenant);
+    if (!raw_tenant.empty() && tenant.empty()) {
+        err = "assertion tenant is not a tenant name";
+        return false;
+    }
+
     out.issuer = iss;
     out.subject = sub;
-    out.tenant = strField(claims, "tenant");
+    out.tenant = tenant;
     out.scope = strField(claims, "scope");
     out.jti = strField(claims, "jti");
     out.token_type = strField(claims, "token_type");

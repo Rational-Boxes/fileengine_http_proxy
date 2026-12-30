@@ -81,12 +81,40 @@ TEST(Fuzz, HostnameTenantIsAPlainNonReservedLabelOrNothing) {
         EXPECT_EQ(t.find('-'), std::string::npos);
         EXPECT_FALSE(webdav::isReservedTenantLabel(t)) << "a reserved label became a tenant";
         EXPECT_NE(t.find_first_not_of("0123456789"), std::string::npos) << "an IPv4 literal became a tenant";
-        EXPECT_EQ(host.rfind(t, 0), 0u) << "the tenant must be a prefix of the host";
+        EXPECT_EQ(t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_"), std::string::npos)
+            << "a label outside the tenant-name rule became a tenant";
+        std::string folded = host;   // DNS is case-insensitive: compare case-folded
+        for (char& c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        EXPECT_EQ(folded.rfind(t, 0), 0u) << "the tenant must be a prefix of the (case-folded) host";
         EXPECT_LE(t.size(), host.size());
     }
 }
 
-TEST(Fuzz, ResolveTenantNeverHonoursAReservedNameAndNeverAnswersEmpty) {
+// Out-of-range bytes in the leading label: DN specials, controls, NUL, high
+// bytes, upper case. Only a plain [a-z0-9_] label (case-folded) is a tenant.
+TEST(Fuzz, HostnameTenantRefusesEveryByteOutsideTheRule) {
+    auto g = fuzz::start("extractTenantFromHostname/bytes");
+    webdav::setLoginLabel("login");
+    const int n = fuzz::iterations();
+    for (int i = 0; i < n; ++i) {
+        std::string label = g.fromAlphabet("acmeACME019_", static_cast<size_t>(g.range(1, 12)));
+        const size_t at = static_cast<size_t>(g.range(0, static_cast<int>(label.size())));
+        const char bad = static_cast<char>(g.range(0, 255));
+        if (g.coin(70)) label.insert(at, 1, bad);
+        const std::string host = label + ".example.com";
+        FUZZ_TRACE(i, host);
+        const std::string t = webdav::extractTenantFromHostname(host);
+        std::string seg = label.substr(0, label.find_first_of("-.:"));   // what the split keeps
+        for (char& c : seg) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool plain = label.find(':') == std::string::npos &&   // a ':' ends the host: no dot, no tenant
+                           !seg.empty() &&
+                           seg.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos &&
+                           seg.find_first_not_of("0123456789") != std::string::npos && !webdav::isReservedTenantLabel(seg);
+        EXPECT_EQ(t, plain ? seg : std::string()) << fuzz::show(host);
+    }
+}
+
+TEST(Fuzz, ResolveTenantNeverHonoursAReservedNameAndAnswersEmptyOnlyForAMalformedHeader) {
     auto g = fuzz::start("resolveTenant");
     webdav::setLoginLabel("login");
     const std::vector<std::string> reserved = {"login", "LOGIN", "Login", "www", "WWW", "wWw"};
@@ -96,10 +124,17 @@ TEST(Fuzz, ResolveTenantNeverHonoursAReservedNameAndNeverAnswersEmpty) {
         const std::string host = randomHost(g);
         FUZZ_TRACE(i, header + " | " + host);
         const std::string t = webdav::resolveTenant(header, host);
+        if (webdav::isMalformedTenantHeader(header)) {
+            // An explicit header outside the tenant-name rule: "" (the door
+            // answers 400), never passed through and never the host's tenant.
+            EXPECT_EQ(t, "") << "a malformed X-Tenant resolved to a tenant";
+            continue;
+        }
         EXPECT_FALSE(t.empty());
         EXPECT_FALSE(webdav::isReservedTenantLabel(t));
+        EXPECT_EQ(t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_"), std::string::npos);
         if (!header.empty() && !webdav::isReservedTenantLabel(header)) {
-            EXPECT_EQ(t, header) << "a non-reserved X-Tenant is the tenant";
+            EXPECT_EQ(t, webdav::normalizeTenantName(header)) << "a non-reserved X-Tenant is the (lower-cased) tenant";
         } else {
             const std::string fromHost = webdav::extractTenantFromHostname(host);
             EXPECT_EQ(t, fromHost.empty() ? std::string("default") : fromHost);
