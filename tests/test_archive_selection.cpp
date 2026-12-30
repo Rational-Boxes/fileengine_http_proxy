@@ -76,3 +76,15 @@ TEST(ArchiveSelection, IsBounded) {
     EXPECT_NE(err.find("more than"), std::string::npos) << err;
     EXPECT_EQ(parseSelection(kForm, std::string(kMaxSelectionBody + 1, 'a'), s, err), SelectionParse::Invalid);
 }
+
+// Added by the mutation run (M08 survived): nothing pinned the uid LENGTH bound,
+// so widening it tenfold passed every test. 64 is the documented ceiling.
+TEST(ArchiveSelection, AUidLongerThan64CharactersIsRefused) {
+    std::set<std::string> s; std::string err;
+    const std::string at64(64, 'a'), at65(65, 'a');
+    EXPECT_TRUE(plausibleUid(at64));
+    EXPECT_FALSE(plausibleUid(at65));
+    EXPECT_EQ(parseSelection(kForm, "uids=" + at65, s, err), SelectionParse::Invalid);
+    EXPECT_EQ(parseSelection(kForm, "uids=" + std::string(640, 'f'), s, err), SelectionParse::Invalid);
+    EXPECT_EQ(parseSelection(kForm, "uids=" + at64, s, err), SelectionParse::Ok) << err;
+}

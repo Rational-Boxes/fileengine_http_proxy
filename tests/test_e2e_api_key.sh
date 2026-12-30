@@ -63,6 +63,9 @@ new_cred() {
 
 echo "1. A webdav-only key is refused at the REST door"
 R=$(new_cred '["webdav"]'); DAV_KEY=$(printf '%s' "$R" | jget key_id); DAV_SEC=$(printf '%s' "$R" | jget secret)
+# Without this a FAILED create sent "user = ':'" and the 401 below passed for an
+# empty credential, never testing the scope check.
+check "webdav-scoped credential created" yes "$([ -n "$DAV_KEY" ] && [ -n "$DAV_SEC" ] && echo yes || echo no)"
 check "webdav-scoped key -> 401" 401 "$(printf 'user = "%s:%s"\n' "$DAV_KEY" "$DAV_SEC" |
       curl -s -o /dev/null -w '%{http_code}' -K - -H "X-Tenant: $FE_TENANT" -X POST "$BASE/v1/auth/token")"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$IDM/v1/me/service-credentials/$DAV_KEY"

@@ -146,7 +146,11 @@ st=$(mint_state mock)
 c1=$(statuscode "$BASE/v1/auth/oauth/mock/callback?code=abc&state=$st")
 # Second use: same state must now be rejected as already-consumed.
 c2=$(statuscode "$BASE/v1/auth/oauth/mock/callback?code=abc&state=$st")
-[ "$c1" != "400" ] && ok "first callback consumes state (got $c1, not 400)" || bad "first consume" "got $c1"
+# "!= 400" passed for 000 (bridge died) and 500. With no LDAP behind it the
+# first callback reaches the identity lookup and is refused there (403), or
+# redirects (302) where an LDAP match exists.
+case "$c1" in 302|403) ok "first callback consumes state (got $c1, not 400)" ;;
+  *) bad "first consume" "want 302/403, got $c1" ;; esac
 [ "$c2" = "400" ] && ok "replayed state -> 400 (one-shot consume)" || bad "replay" "got $c2"
 
 st=$(mint_state mock)

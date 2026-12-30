@@ -136,7 +136,11 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/files/$TXT/content?ticke
 [ "$code" = 401 ] && ok "ticket opens no other file (401)" || bad "other file: $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $T" "$BASE/v1/files/$VID/content")
 [ "$code" = 401 ] && ok "ticket refused as a bearer (401)" || bad "as bearer: $code"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/files/$VID/content?ticket=${T%?}x")
+# Tamper the FIRST signature char: the last one carries padding bits, and
+# "${T%?}x" left the token unchanged when it already ended in x (or differed only
+# in bits a lenient base64url decoder drops: w/x/y/z share their top 4 bits).
+TSIG="${T##*.}"; [ "${TSIG:0:1}" = A ] && TC=Q || TC=A
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/files/$VID/content?ticket=${T%.*}.${TC}${TSIG:1}")
 [ "$code" = 401 ] && ok "tampered ticket refused (401)" || bad "tampered: $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/v1/files/$TXT/playback-ticket")
 [ "$code" = 415 ] && ok "no playback ticket for non-media (415)" || bad "txt ticket: $code"

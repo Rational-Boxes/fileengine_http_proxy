@@ -199,6 +199,39 @@ target_link_libraries(assertion_tests
 add_test(NAME assertion_tests COMMAND assertion_tests)
 
 # ---------------------------------------------------------------------------
+# Seeded random-input fuzzing of the pure input boundaries (tests/test_fuzz.cpp).
+# Bounded and reproducible: FUZZ_ITERATIONS (default 200 per target) and
+# FUZZ_SEED (default 20261230) — printed per target and in every failure.
+add_executable(fuzz_tests tests/test_main.cpp tests/test_fuzz.cpp src/utils.cpp)
+target_include_directories(fuzz_tests PRIVATE include)
+target_compile_features(fuzz_tests PRIVATE cxx_std_17)
+target_link_libraries(fuzz_tests
+    Poco::JSON
+    Poco::Net
+    Poco::Crypto
+    Poco::Foundation
+    ZLIB::ZLIB
+    Threads::Threads
+    GTest::gtest
+)
+add_test(NAME fuzz_tests COMMAND fuzz_tests)
+# Pinned product defects: DISABLED_KnownBug_* tests run here and are EXPECTED to
+# fail. When the defect is fixed the test passes, this entry fails, and the pin
+# must be turned into an ordinary test (drop DISABLED_ and this entry).
+add_test(NAME known_bug_url_decode_invalid_escape
+         COMMAND fuzz_tests --gtest_also_run_disabled_tests
+                 --gtest_filter=Fuzz.DISABLED_KnownBug_UrlDecodeInventsBytesForInvalidEscapes)
+set_tests_properties(known_bug_url_decode_invalid_escape PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
+add_test(NAME known_bug_cidr_prefix_wraps
+         COMMAND fuzz_tests --gtest_also_run_disabled_tests
+                 --gtest_filter=Fuzz.DISABLED_KnownBug_CidrPrefixWrapsModulo2To32)
+set_tests_properties(known_bug_cidr_prefix_wraps PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
+add_test(NAME known_bug_zip_long_path
+         COMMAND fuzz_tests --gtest_also_run_disabled_tests
+                 --gtest_filter=Fuzz.DISABLED_KnownBug_ZipEntryPathOver65535BytesCorruptsTheArchive)
+set_tests_properties(known_bug_zip_long_path PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
+
+# ---------------------------------------------------------------------------
 # Service-token coverage: asserts that every outbound gRPC ClientContext in the
 # client wrapper attaches the service credential. Hermetic — it reads the source
 # rather than making a call, because the failure it guards against (a streaming

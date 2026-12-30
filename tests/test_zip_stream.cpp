@@ -122,6 +122,9 @@ TEST(ZipNames, ASeparatorInANameCannotClimbOut) {
     EXPECT_EQ(sanitizeSegment("."), "_");
     EXPECT_EQ(sanitizeSegment(""), "_");
     EXPECT_EQ(sanitizeSegment("tab\there"), "tab_here");
+    // DEL (0x7F) is a control character too (mutation M15 survived without this).
+    EXPECT_EQ(sanitizeSegment("del\x7Fhere"), "del_here");
+    EXPECT_EQ(sanitizeSegment(std::string("nul\0x", 5)), "nul_x");
     EXPECT_EQ(sanitizeSegment("report. "), "report");
     EXPECT_EQ(sanitizeSegment("Plan ü.pdf"), "Plan ü.pdf");   // UTF-8 untouched
 }

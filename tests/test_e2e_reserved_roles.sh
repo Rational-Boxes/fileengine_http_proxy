@@ -224,9 +224,14 @@ EOF
         if [ -n "$rt" ]; then
             SESSIONS+=("$rt")
             who=$(curl -s -H "Authorization: Bearer $rt" -H "X-Tenant: $FE_TENANT" "$BASE/v1/whoami")
-            roles_of <<<"$who" | grep -qx system_admin \
-                && bad "whoami after refresh must lack system_admin" "$who" \
-                || ok "whoami after refresh lacks system_admin"
+            # The absence check alone passed for an empty/failed whoami.
+            if [ -z "$(jget user <<<"$who")" ]; then
+                bad "whoami with the refreshed token" "$who"
+            elif roles_of <<<"$who" | grep -qx system_admin; then
+                bad "whoami after refresh must lack system_admin" "$who"
+            else
+                ok "whoami after refresh lacks system_admin"
+            fi
         else
             bad "refresh the post-plant session" "no token"
         fi
@@ -288,8 +293,9 @@ code=$(code_for -u "$FE_NONADMIN:$FE_NONADMIN_PASS" -H "X-Tenant: $FE_TENANT" -X
 [ "$code" = "403" ] && ok "POST /v1/sync as non-admin -> 403" \
                     || bad "POST /v1/sync as non-admin must be 403" "got $code"
 code=$(code_for -H "Authorization: Bearer $TOKEN" -H "X-Tenant: $FE_TENANT" "$BASE/v1/storage")
-[ "$code" != "403" ] && ok "GET /v1/storage as tenant admin -> $code (not refused)" \
-                     || bad "GET /v1/storage as tenant admin must not be 403" "got $code"
+# "!= 403" passed for 000 and 5xx; a tenant admin is served (200).
+[ "$code" = "200" ] && ok "GET /v1/storage as tenant admin -> 200 (not refused)" \
+                    || bad "GET /v1/storage as tenant admin must be 200" "got $code"
 
 # ---- 5. F4: storage is the workspace's own content; F3: sync is retired -----
 echo "[F3/F4] /v1/storage reports this workspace by class; /v1/sync is gone"

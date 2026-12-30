@@ -105,9 +105,16 @@ out=$(curl -s -u "$CRED" -X POST "$BASE/v1/auth/token")
 # instead of a session — this suite drives the password path, so it needs a
 # NON-enrolled FE_USER. Detect + bail out clearly rather than cascading failures.
 if grep -q '"mfa_required":true' <<<"$out"; then
-    echo "  \033[33m⊘\033[0m FE_USER has 2FA enrolled; this suite needs a non-enrolled user (or MFA off)."
+    # This used to print "ABORTING" and exit 0 — which run_e2e_suite.sh counted
+    # as PASSED (it only recognises a leading "SKIP:"), and which also threw away
+    # any failure already recorded above. Fail if something failed; otherwise
+    # report a visible skip.
+    echo "  FE_USER has 2FA enrolled; this suite needs a non-enrolled user (or MFA off)."
     echo "     (2FA itself is covered by tests/test_e2e_2fa.sh.)"
-    echo " ABORTING token-dependent checks."
+    if [ "$FAIL" -gt 0 ]; then
+        echo " RESULTS (partial):  PASS=$PASS  FAIL=$FAIL"; printf '   - %s\n' "${FAILED[@]}"; exit 1
+    fi
+    echo "SKIP: FE_USER is 2FA-enrolled; token-dependent checks need a non-enrolled user (ran $PASS pre-auth checks)"
     exit 0
 fi
 # The bearer token is a signed HS256 JWT (base64url segments, dot-separated).
@@ -202,8 +209,14 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X DELETE "$BASE/v1/dirs
 
 # The folder is gone from the root listing...
 out=$(curl -s "${A[@]}" "$BASE/v1/dirs/$ROOT")
-grep -q "${SUF}_del" <<<"$out" && bad "reachability" "deleted dir still listed at root" \
-    || ok "deleted folder no longer listed at root"
+# An absence check over a FAILED listing passed; require a real listing.
+if ! grep -q '"entries":\[' <<<"$out"; then
+    bad "deleted folder no longer listed at root" "root listing failed: ${out:0:120}"
+elif grep -q "${SUF}_del" <<<"$out"; then
+    bad "reachability" "deleted dir still listed at root"
+else
+    ok "deleted folder no longer listed at root"
+fi
 
 # ...and for a NON-ADMIN its DESCENDANTS are hidden everywhere by reachability,
 # even by direct UID (leak-proof — the child's own deleted flag is untouched, it's
@@ -216,14 +229,23 @@ grep -q "${SUF}_del" <<<"$out" && bad "reachability" "deleted dir still listed a
 if [ -n "$USER2" ] && [ -n "$PASS2" ]; then
     U2=(-u "$USER2:$PASS2")
     code=$(curl -s -o /dev/null -w '%{http_code}' "${U2[@]}" "$BASE/v1/files/$LEAF/content")
-    [ "$code" != "200" ] && ok "non-admin: descendant file hidden by direct UID ($code)" \
-        || bad "reachability LEAK" "buried file readable by a NON-admin under a deleted folder"
+    case "$code" in   # "!= 200" also passed for 000 (bridge gone) and 5xx
+      403|404|410) ok "non-admin: descendant file hidden by direct UID ($code)" ;;
+      200) bad "reachability LEAK" "buried file readable by a NON-admin under a deleted folder" ;;
+      *)   bad "non-admin: descendant file hidden by direct UID" "want 403/404/410, got $code" ;;
+    esac
     code=$(curl -s -o /dev/null -w '%{http_code}' "${U2[@]}" "$BASE/v1/dirs/$RSUB")
-    [ "$code" != "200" ] && ok "non-admin: descendant subdir not listable ($code)" \
-        || bad "reachability LEAK" "subdir listable by a NON-admin under a deleted folder"
+    case "$code" in   # "!= 200" also passed for 000 (bridge gone) and 5xx
+      403|404|410) ok "non-admin: descendant subdir not listable ($code)" ;;
+      200) bad "reachability LEAK" "subdir listable by a NON-admin under a deleted folder" ;;
+      *)   bad "non-admin: descendant subdir not listable" "want 403/404/410, got $code" ;;
+    esac
     code=$(curl -s -o /dev/null -w '%{http_code}' "${U2[@]}" "$BASE/v1/nodes/$LEAF")
-    [ "$code" != "200" ] && ok "non-admin: descendant stat hidden by direct UID ($code)" \
-        || bad "reachability LEAK" "stat readable by a NON-admin under a deleted folder"
+    case "$code" in   # "!= 200" also passed for 000 (bridge gone) and 5xx
+      403|404|410) ok "non-admin: descendant stat hidden by direct UID ($code)" ;;
+      200) bad "reachability LEAK" "stat readable by a NON-admin under a deleted folder" ;;
+      *)   bad "non-admin: descendant stat hidden by direct UID" "want 403/404/410, got $code" ;;
+    esac
 else
     skip "reachability hiding for a NON-admin (set FE_USER2/FE_PASS2 to a non-admin member of the tenant)"
 fi
@@ -318,8 +340,12 @@ out=$(curl -s "${A[@]}" "$BASE/v1/files/$F2/versions")
 vc=$(grep -oE '[0-9]{8}_[0-9]{6}' <<<"$out" | wc -l)
 [ "$vc" -ge 3 ] && ok "GET /v1/files/{uid}/versions ($vc)" || bad "versions list" "$out"
 TS=$(grep -oE '[0-9]{8}_[0-9]{6}(\.[0-9]+)?' <<<"$out" | head -1)
-out=$(curl -s "${A[@]}" "$BASE/v1/files/$F2/versions/$TS")
-[ -n "$out" ] && ok "GET specific version" || bad "get version" "$out"
+# "[ -n "$out" ]" passed for any error body. The version's bytes are one of the
+# three writes above, and nothing else.
+vcode=$(curl -s -o /tmp/hb_ver -w '%{http_code}' "${A[@]}" "$BASE/v1/files/$F2/versions/$TS")
+out=$(cat /tmp/hb_ver 2>/dev/null); rm -f /tmp/hb_ver
+{ [ -n "$TS" ] && [ "$vcode" = 200 ] && case "$out" in v1|v2|v3) true ;; *) false ;; esac; } \
+  && ok "GET specific version ($TS -> $out)" || bad "get version" "ts='$TS' code=$vcode body=$out"
 out=$(curl -s "${A[@]}" -X POST "$BASE/v1/files/$F2/restore" -d "{\"version_timestamp\":\"$TS\"}")
 grep -q 'restored_version' <<<"$out" && ok "POST restore version" || bad "restore" "$out"
 # Purging versions needs CULL_VERSIONS, a DESTROY-DATA bit that NO admin role
@@ -365,7 +391,9 @@ grep -q 'copyme.txt' <<<"$(curl -s "${A[@]}" "$BASE/v1/dirs/$SUB")" && ok "copie
 
 # error mapping
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" "$BASE/v1/nodes/deadbeef-0000-0000-0000-000000000000")
-{ [ "$code" = "404" ] || [ "$code" = "500" ]; } && ok "stat bogus uid -> error status ($code)" || bad "stat bogus" "got $code"
+# Accepting 500 here meant a server fault passed as "the error mapping works".
+# httpStatusForCoreError maps "does not exist"/"not found" to 404 (test_utils.cpp).
+[ "$code" = "404" ] && ok "stat bogus uid -> 404" || bad "stat bogus" "want 404, got $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" "$BASE/v1/bogus/resource")
 [ "$code" = "404" ] && ok "unknown route -> 404" || bad "unknown route" "got $code"
 
@@ -428,8 +456,10 @@ grep -q "$CLAIM" <<<"$(curl -s "${A[@]}" "$BASE/v1/principals?types=claim")" \
   && ok "claim catalog includes granted claim" || bad "claim catalog"
 grep -q "$CLAIM" <<<"$(curl -s "${A[@]}" "$BASE/v1/principals?types=claim&q=dept=")" \
   && ok "claim prefix filter matches" || bad "claim prefix match"
-! grep -q "$CLAIM" <<<"$(curl -s "${A[@]}" "$BASE/v1/principals?types=claim&q=zzz_nomatch")" \
-  && ok "claim prefix filter excludes non-matches" || bad "claim prefix exclude"
+# "! grep" alone passed when the request failed; the answer must be a real one.
+nm=$(curl -s "${A[@]}" "$BASE/v1/principals?types=claim&q=zzz_nomatch")
+{ grep -q '"claims"' <<<"$nm" && ! grep -q "$CLAIM" <<<"$nm"; } \
+  && ok "claim prefix filter excludes non-matches" || bad "claim prefix exclude" "$nm"
 # Role type-ahead is sourced from LDAP groups (groupOfNames under the tenant),
 # not the core role registry — so match a seeded tenant group by prefix.
 grep -q '"administrators"' <<<"$(curl -s "${A[@]}" "$BASE/v1/principals?types=role&q=admin")" \

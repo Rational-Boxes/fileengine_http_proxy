@@ -130,14 +130,24 @@ if [ -z "$UID1" ]; then bad "create a file to erase" "no uid returned"; else
 
     # ── 2. The content is actually gone ─────────────────────────────────────
     echo "[destruction]"
+    # "Not 200" is not enough: 000 (bridge gone) or a 5xx is not "unreadable
+    # because erased", it is "the check could not be made". Only a refusal the
+    # door documents for an erased file counts (test hardening, 2026-12-30).
     c=$(code_of "$ETOKEN" GET "/v1/files/$UID1/content")
-    [ "$c" != "200" ] && ok "content is unreadable after erasure ($c)" \
-                      || bad "content is unreadable after erasure" "still 200"
+    case "$c" in
+      404|409|410) ok "content is unreadable after erasure ($c)" ;;
+      *) bad "content is unreadable after erasure" "want 404/409/410, got $c" ;;
+    esac
+    # Same shape: an error body or an empty body (no "version" substring at all)
+    # used to pass as "every version destroyed". Require an answer that SAYS so:
+    # 200 with an empty list, or a documented not-found/conflict.
+    vc=$(code_of "$ETOKEN" GET "/v1/files/$UID1/versions")
     v=$(api "$ETOKEN" GET "/v1/files/$UID1/versions")
-    if grep -qE '"versions":\[\s*\]' <<<"$v" || ! grep -q '"version' <<<"$v"; then
-        ok "every version is destroyed"
+    if { [ "$vc" = 200 ] && grep -qE '"versions":\[\s*\]' <<<"$v"; } \
+       || [ "$vc" = 404 ] || [ "$vc" = 409 ] || [ "$vc" = 410 ]; then
+        ok "every version is destroyed ($vc)"
     else
-        bad "every version is destroyed" "$v"
+        bad "every version is destroyed" "code $vc: $v"
     fi
 
     # ── 3. The fact survives; the name does not ─────────────────────────────
@@ -161,11 +171,13 @@ if [ -z "$UID1" ]; then bad "create a file to erase" "no uid returned"; else
     # Written as an if, not an || && || chain: that chain evaluates left to
     # right, so `A || B && C || D` ran C whenever B was true and reported a
     # failure that had not happened.
-    if [ "$ecode" = "202" ] || [ "$ecode" = "200" ]; then
-        bad "a second erasure is refused" "got $ecode"
-    else
-        ok "a second erasure is refused ($ecode)"
-    fi
+    # Anything but 2xx used to pass, including 000 (bridge gone) and a 5xx.
+    # A refusal is a 4xx (409 "already erased" by httpStatusForCoreError).
+    case "$ecode" in
+      4??) [ "$ecode" != 401 ] && ok "a second erasure is refused ($ecode)" \
+                               || bad "a second erasure is refused" "got 401 (auth, not a refusal)" ;;
+      *)   bad "a second erasure is refused" "want a 4xx refusal, got $ecode" ;;
+    esac
 
     # ── 5. The attestation record ───────────────────────────────────────────
     echo "[attestation]"
@@ -199,14 +211,20 @@ fi
 echo "[no phantom rows]"
 if [ -n "$UID1" ]; then
     lst=$(api "$ETOKEN" GET "/v1/dirs/root")
-    if grep -q "\"uid\":\"$UID1\"" <<<"$lst"; then
+    # An absence check over a failed listing proves nothing: an error or empty
+    # body never contains the uid. Require a real listing first.
+    if ! grep -q '"entries":\[' <<<"$lst"; then
+        bad "the erased file is gone from the listing" "listing failed: ${lst:0:120}"
+    elif grep -q "\"uid\":\"$UID1\"" <<<"$lst"; then
         bad "the erased file is gone from the listing" "still present as a row"
     else
         ok "the erased file is gone from the listing"
     fi
     # Not in the with-deleted view either: it is not a deleted file.
     lstd=$(api "$ETOKEN" GET "/v1/dirs/root?deleted=true")
-    if grep -q "\"uid\":\"$UID1\"" <<<"$lstd"; then
+    if ! grep -q '"entries":\[' <<<"$lstd"; then
+        bad "the erased file is gone from the deleted view too" "listing failed: ${lstd:0:120}"
+    elif grep -q "\"uid\":\"$UID1\"" <<<"$lstd"; then
         bad "the erased file is gone from the deleted view too" "shows as recoverable"
     else
         ok "the erased file is gone from the deleted view too"
@@ -297,8 +315,15 @@ if [ -z "$FDIR" ]; then skip "folder erasure (could not create a folder)"; else
         printf '%s' "$uid"
     }
     TOP=$(mkin "$FDIR" "top-$STAMP.txt")
-    DEEP=$(mkin "$SUB" "deep-$STAMP.txt")
-    ok "built a folder with a file and a nested subfolder"
+    DEEP=""
+    [ -n "$SUB" ] && DEEP=$(mkin "$SUB" "deep-$STAMP.txt")
+    # An empty uid made every later check pass vacuously (GET /v1/files//content
+    # is "not 200"). Report the fixture failure instead.
+    if [ -n "$TOP" ] && [ -n "$DEEP" ]; then
+        ok "built a folder with a file and a nested subfolder"
+    else
+        bad "built a folder with a file and a nested subfolder" "sub='$SUB' top='$TOP' deep='$DEEP'"
+    fi
 
     resp=$(api "$ETOKEN" POST "/v1/files/$FDIR/erase" '{"reason":"folder e2e"}')
     n=$(grep -o '"erasure_ids":\[[^]]*\]' <<<"$resp" | grep -o '"' | wc -l)
@@ -309,27 +334,23 @@ if [ -z "$FDIR" ]; then skip "folder erasure (could not create a folder)"; else
 
     # The nested file is the one the old code never reached at all.
     for u in "$TOP" "$DEEP"; do
+        [ -n "$u" ] || continue   # already reported as a fixture failure
         c=$(code_of "$ETOKEN" GET "/v1/files/$u/content")
-        [ "$c" != "200" ] && ok "content destroyed ($u)" || bad "content destroyed" "$u still 200"
+        case "$c" in
+          404|409|410) ok "content destroyed ($u: $c)" ;;
+          *) bad "content destroyed" "$u: want 404/409/410, got $c" ;;
+        esac
     done
 
     # And the part that actually mattered: each FILE must carry participants, so
     # the services holding its derived copies are asked. A record with an empty
     # awaiting list on a file means nobody was ever told.
-    for u in "$TOP" "$DEEP"; do
-        eid=$(api "$ETOKEN" GET "/v1/dirs/root" >/dev/null; \
-              grep -o '"erasure_ids":\[[^]]*\]' <<<"$resp" >/dev/null; echo "")
-    done
-    missing=0
-    for eid in $(grep -o '"erasure_ids":\[[^]]*\]' <<<"$resp" | tr -d '[]"' | sed 's/erasure_ids://' | tr ',' ' '); do
-        st=$(api "$ETOKEN" GET "/v1/erasures/$eid")
-        # Renditions legitimately have none; a FILE with content must have some.
-        if grep -q '"state":"initiated"' <<<"$st" || grep -qE '"awaiting":\[\s*"' <<<"$st"; then
-            :   # has participants outstanding — correct for a real file
-        fi
-    done
+    # (Two loops that sat here asserted nothing — one assigned "" per file, the
+    # other ran a no-op `:` per record — and were removed; the direct assertion
+    # below is the real check.)
     # Direct assertion: the two documents' own records name participants.
     for u in "$TOP" "$DEEP"; do
+        [ -n "$u" ] || continue
         found=0
         for eid in $(grep -o '"erasure_ids":\[[^]]*\]' <<<"$resp" | tr -d '[]"' | sed 's/erasure_ids://' | tr ',' ' '); do
             st=$(api "$ETOKEN" GET "/v1/erasures/$eid")

@@ -99,7 +99,11 @@ LOCKED=$(put_ "$MIXED" "locked-$TAG-6.txt" "CANARY-$TAG-6")
 TRASHED=$(put_ "$TOP" "trashed-$TAG-7.txt" "CANARY-$TAG-7")
 curl -s -o /dev/null "${A[@]}" -X DELETE "$BASE/v1/files/$TRASHED"
 d1=$(deny_ "$SECRET" false); d2=$(deny_ "$PRIV" true); d3=$(deny_ "$SHUT" false); d4=$(deny_ "$LOCKED" false)
-[ -n "$TOP" ] && [ -n "$LOCKED" ] && [ "$d1$d2$d3$d4" = "204204204204" ] \
+# Every uid a later check uses must exist: an empty one turns "/v1/dirs/$X/archive"
+# into "/v1/dirs//archive", whose refusal then passed as an ACL refusal.
+[ -n "$TOP" ] && [ -n "$OPEN" ] && [ -n "$SECRET" ] && [ -n "$PRIV" ] && [ -n "$INNER" ] \
+    && [ -n "$SHUT" ] && [ -n "$MIXED" ] && [ -n "$LOCKED" ] && [ -n "$TRASHED" ] \
+    && [ "$d1$d2$d3$d4" = "204204204204" ] \
     && ok "tree built; READ denied to $FE_USER2 on a file, a folder (recursive), a folder (alone), a file in a visible folder" \
     || { bad "setup" "deny codes $d1 $d2 $d3 $d4"; fe_cleanup "$TOP" dirs; exit 1; }
 
@@ -166,7 +170,9 @@ for pair in "recursively denied:$PRIV" "denied on its own:$SHUT"; do
 done
 code=$(curl -s -o "$WORK/d.zip" -w '%{http_code}' "${U[@]}" "$BASE/v1/dirs/$INNER/archive")
 c=none; [ "$code" = 200 ] && c=$(canaries_in "$WORK/d.zip")
-[ "$code" != 200 ] && ok "a subfolder of a denied folder, by uid: $code" || bad "inner by uid" "200, canaries $c"
+# "!= 200" also passed for 000 (bridge gone) and a 5xx.
+case "$code" in 403|404) ok "a subfolder of a denied folder, by uid: $code" ;;
+  *) bad "inner by uid" "want 403/404, got $code (canaries $c)" ;; esac
 # A ticket is scoped to ONE folder: the non-admin's ticket for TOP opens nothing else.
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/dirs/$PRIV/archive?ticket=$T")
 [ "$code" = 401 ] && ok "the TOP ticket does not open a subfolder by uid" || bad "ticket rescoped" "got $code"
@@ -180,7 +186,9 @@ B=(-H "Authorization: Bearer $TOKEN" -H "X-Tenant: $FE_TENANT2")
 code=$(curl -s -o "$WORK/x.zip" -w '%{http_code}' "${B[@]}" "$BASE/v1/dirs/$TOP/archive")
 code2=$(curl -s -o /dev/null -w '%{http_code}' "${B[@]}" -X POST "$BASE/v1/dirs/$TOP/archive-ticket")
 c=none; [ "$code" = 200 ] && c=$(canaries_in "$WORK/x.zip")
-[ "$code" != 200 ] && [ "$code2" != 200 ] \
+case "$code" in 403|404) ca=1 ;; *) ca=0 ;; esac
+case "$code2" in 403|404) cb=1 ;; *) cb=0 ;; esac
+[ "$ca$cb" = 11 ] \
     && ok "a member of both tenants cannot archive a $FE_TENANT folder through $FE_TENANT2 ($code / $code2)" \
     || bad "cross-tenant archive" "archive $code (canaries $c), ticket $code2"
 
