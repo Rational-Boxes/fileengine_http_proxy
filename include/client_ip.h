@@ -39,8 +39,37 @@
 
 namespace httpbridge {
 
+// Strict CIDR prefix: 1-3 decimal digits, at most 32 (IPv4) or 128 (IPv6).
+// std::stoul was lenient twice over: it skipped leading whitespace and trailing
+// garbage ("0x8" read as 0) and the cast to unsigned wrapped 2^32+n to /n — so a
+// typo'd entry silently became a wider network, failing OPEN. Returns -1 when
+// the text is not a valid prefix for `family`.
+inline int parseCidrPrefix(const std::string& text, Poco::Net::IPAddress::Family family) {
+    if (text.empty() || text.size() > 3) return -1;
+    if (text.find_first_not_of("0123456789") != std::string::npos) return -1;
+    const int v = std::stoi(text);
+    const int max = family == Poco::Net::IPAddress::IPv6 ? 128 : 32;
+    return v <= max ? v : -1;
+}
+
+// True if `cidr` is a well-formed plain IP or `addr/prefix` (for startup
+// validation). On failure `why` says what is wrong.
+inline bool isValidCidr(const std::string& cidr, std::string* why = nullptr) {
+    auto fail = [why](const std::string& w) { if (why) *why = w; return false; };
+    Poco::Net::IPAddress a;
+    const auto slash = cidr.find('/');
+    const std::string host = slash == std::string::npos ? cidr : cidr.substr(0, slash);
+    if (host.find_first_not_of(" \t") == std::string::npos || !Poco::Net::IPAddress::tryParse(host, a))
+        return fail("is not an IP address");
+    if (slash != std::string::npos && parseCidrPrefix(cidr.substr(slash + 1), a.family()) < 0)
+        return fail(std::string("has an invalid prefix (expected 0..") +
+                    (a.family() == Poco::Net::IPAddress::IPv6 ? "128" : "32") + ")");
+    return true;
+}
+
 // True if `ip` is within the CIDR (`a.b.c.d/n`) or equals the plain IP `cidr`.
-// Malformed inputs are treated as no-match (fail-closed).
+// Malformed inputs (including an out-of-range or non-decimal prefix) are
+// treated as no-match (fail-closed).
 inline bool ipInCidr(const std::string& ip, const std::string& cidr) {
     try {
         Poco::Net::IPAddress addr(ip);
@@ -49,9 +78,10 @@ inline bool ipInCidr(const std::string& ip, const std::string& cidr) {
             return addr == Poco::Net::IPAddress(cidr);
         }
         Poco::Net::IPAddress net(cidr.substr(0, slash));
-        const unsigned prefix = static_cast<unsigned>(std::stoul(cidr.substr(slash + 1)));
+        const int prefix = parseCidrPrefix(cidr.substr(slash + 1), net.family());
+        if (prefix < 0) return false;
         if (addr.family() != net.family()) return false;
-        Poco::Net::IPAddress mask(prefix, net.family());
+        Poco::Net::IPAddress mask(static_cast<unsigned>(prefix), net.family());
         return (addr & mask) == (net & mask);
     } catch (...) {
         return false;

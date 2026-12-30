@@ -2531,7 +2531,14 @@ private:
                     if (e->type() == fileengine_rpc::SYMLINK) continue;
                     const std::string name = names.claim(zip::sanitizeSegment(e->name()));
                     const std::string path = cur.prefix.empty() ? name : cur.prefix + "/" + name;
-                    if (e->type() == fileengine_rpc::DIRECTORY) {
+                    const bool isDir = e->type() == fileengine_rpc::DIRECTORY;
+                    if (!zip::entryNameFits(path, isDir)) {
+                        // A ZIP name field is 16 bits; skip it (and, for a folder,
+                        // everything under it) like any other unarchivable member.
+                        skipped.push_back(path.substr(0, 200) + "...: path is too long for a ZIP entry");
+                        continue;
+                    }
+                    if (isDir) {
                         subdirs.push_back({e->uid(), path});
                     } else {
                         members.push_back({e->uid(), path, false, e->modified_at(), e->size()});

@@ -87,6 +87,16 @@ CASES = [
      "        case Revocation::Revoked: return false;\n        case Revocation::Unknown: return opts_.fail_open;\n    }\n    return opts_.fail_open;  // unreachable; refuse by default",
      "        case Revocation::Revoked: return false;\n        case Revocation::Unknown: return true;\n    }\n    return opts_.fail_open;  // unreachable; refuse by default",
      "denylist_tests", "TokenDenylist.*", "an unreachable denylist admits revoked tokens"),
+    ("M22", "include/client_ip.h", "if (text.empty() || text.size() > 3) return -1;", "if (text.empty()) return -1;",
+     "fuzz_tests", "Fuzz.CidrPrefixIsParsedStrictly", "a 2^32+n prefix is read again (overflow/huge prefix)"),
+    ("M23", "include/client_ip.h", "return v <= max ? v : -1;", "return v;",
+     "fuzz_tests", "Fuzz.CidrPrefixIsParsedStrictly", "/33 or /129 is accepted as a prefix"),
+    ("M24", "include/client_ip.h", "if (text.find_first_not_of(\"0123456789\") != std::string::npos) return -1;", "",
+     "fuzz_tests", "Fuzz.CidrPrefixIsParsedStrictly", "a non-decimal prefix (0x8, 8x) is read leniently"),
+    ("M25", "include/zip_stream.h", "return path.size() + (dir ? 1 : 0) <= kMaxEntryNameBytes;", "return true;",
+     "fuzz_tests", "Fuzz.ZipEntryPathOver65535BytesIsRefused", "a >65535-byte entry name is written (corrupt archive)"),
+    ("M26", "src/utils.cpp", "std::isxdigit(static_cast<unsigned char>(encoded[i + 2]))) {", "true) {",
+     "fuzz_tests", "Fuzz.UrlDecodeKeepsInvalidEscapesLiterally", "urlDecode invents a byte for \"%1z\""),
 ]
 
 

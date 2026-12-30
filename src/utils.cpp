@@ -66,7 +66,12 @@ std::string trim(const std::string& str) {
 std::string urlDecode(const std::string& encoded) {
     std::string decoded;
     for (size_t i = 0; i < encoded.length(); ++i) {
-        if (encoded[i] == '%' && i + 2 < encoded.length()) {
+        // Only a '%' followed by exactly two hex digits is an escape. Anything
+        // else ("%zz", "%1z", "% 1", a trailing "%") is kept literally: strtol
+        // of a non-hex pair used to invent a byte that was never sent.
+        if (encoded[i] == '%' && i + 2 < encoded.length() &&
+            std::isxdigit(static_cast<unsigned char>(encoded[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(encoded[i + 2]))) {
             std::string hex = encoded.substr(i + 1, 2);
             char ch = static_cast<char>(std::strtol(hex.c_str(), nullptr, 16));
             decoded += ch;

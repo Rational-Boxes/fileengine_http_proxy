@@ -13,9 +13,9 @@
 // DOS time / Content-Disposition / the writer, ticket TTL clamping and claim
 // checks, the reserved-role normaliser, and the CORS allow-list.
 //
-// Known product defects found by these targets are pinned in the DISABLED_
-// KnownBug_* tests at the bottom; CMake runs them as WILL_FAIL ctest entries so
-// the entry flips to a failure (and must be removed) the day the bug is fixed.
+// The product defects these targets found (CIDR prefix wrap, ZIP names over
+// 65535 bytes, urlDecode of invalid escapes) were fixed on fix/hardening-findings;
+// their former pins are the ordinary tests at the bottom.
 #include <gtest/gtest.h>
 
 #include <zlib.h>
@@ -428,11 +428,10 @@ TEST(Fuzz, CidrMatchingFailsClosedOnGarbage) {
             << "matched an unparseable network";
         if (cidr.find('/') != std::string::npos && b.family() == Poco::Net::IPAddress::IPv4) {
             const std::string pfx = cidr.substr(cidr.find('/') + 1);
-            // A well-formed decimal prefix must be within 0..32 to match at all.
-            // Malformed prefixes ("0x8", "8x", 2^32+n) are lenient today — that
-            // is the pinned DISABLED_KnownBug_CidrPrefixWrapsModulo2To32.
-            if (!pfx.empty() && pfx.size() < 12 && pfx.find_first_not_of("0123456789") == std::string::npos)
-                EXPECT_LE(std::stol(pfx), 32L);
+            // Only a 1-3 digit decimal prefix within 0..32 can match at all;
+            // "0x8", "8x", " 8", "" and 2^32+n match nothing (CidrPrefixIsParsedStrictly).
+            EXPECT_TRUE(!pfx.empty() && pfx.size() <= 3 && pfx.find_first_not_of("0123456789") == std::string::npos &&
+                        std::stoi(pfx) <= 32) << "matched with a malformed prefix " << fuzz::show(pfx);
         }
     }
 }
@@ -567,7 +566,7 @@ TEST(Fuzz, ZipWriterOutputParsesForRandomEntries) {
         std::vector<std::pair<std::string, std::string>> files;
         SiblingNames names;
         for (int k = 0; k < entries; ++k) {
-            // Entry paths over 65535 bytes are a pinned defect (KnownBug below),
+            // Entry paths over 65535 bytes are refused (ZipEntryPathOver65535BytesIsRefused),
             // so the property run keeps them under the 16-bit name field.
             std::string raw = g.hostile("f.txt");
             if (raw.size() > 4000) raw.resize(4000);
@@ -693,54 +692,76 @@ TEST(Fuzz, CorsEchoesOnlyAnExactAllowListedOrigin) {
     }
 }
 
-// ── pinned product defects (run as WILL_FAIL by ctest; see CMakeLists.txt) ──
+// ── formerly pinned product defects (fixed on fix/hardening-findings) ──────
 
-// webdav::urlDecode turns an INVALID escape into a byte that was never sent:
-// strtol() of a non-hex pair returns 0, so "a%zzb" decodes to "a\0b" and
-// "%1z" to "\x01". An invalid escape should be refused or kept literally.
-// Latent today (no caller in either door's src/ uses urlDecode), which is why
-// it is pinned rather than urgent. Flips to passing when fixed.
-TEST(Fuzz, DISABLED_KnownBug_UrlDecodeInventsBytesForInvalidEscapes) {
+// webdav::urlDecode used to turn an INVALID escape into a byte that was never
+// sent (strtol of a non-hex pair is 0, so "a%zzb" decoded to "a\0b"). An
+// invalid escape is now kept literally.
+TEST(Fuzz, UrlDecodeKeepsInvalidEscapesLiterally) {
     for (const std::string in : {"a%zzb", "%G1", "%1z", "%-1", "% 1"}) {
         const std::string out = webdav::urlDecode(in);
         EXPECT_EQ(out.find('\0'), std::string::npos) << fuzz::show(in) << " -> " << fuzz::show(out);
         EXPECT_EQ(out.find('\x01'), std::string::npos) << fuzz::show(in) << " -> " << fuzz::show(out);
+        EXPECT_EQ(out, in) << "an invalid escape is kept as sent";
     }
+    EXPECT_EQ(webdav::urlDecode("a%41b%2f"), "aAb/");
+    EXPECT_EQ(webdav::urlDecode("100%"), "100%");
+    EXPECT_EQ(webdav::urlDecode("%4"), "%4");
 }
 
-// client_ip.h ipInCidr parses the prefix with std::stoul and casts it to
-// `unsigned`, so a prefix of 2^32 + n silently becomes /n: "10.0.0.0/4294967304"
-// is /8, and "0.0.0.0/4294967296" is /0 — every address. TRUSTED_PROXIES is
-// configuration, but the failure is silent and fails OPEN (a typo'd entry
-// trusts every peer as a proxy, so any client can choose its audited IP via
-// X-Forwarded-For). An out-of-range prefix should not match at all.
-TEST(Fuzz, DISABLED_KnownBug_CidrPrefixWrapsModulo2To32) {
-    EXPECT_FALSE(httpbridge::ipInCidr("10.1.2.3", "10.0.0.0/4294967304"));     // == /8
-    EXPECT_FALSE(httpbridge::ipInCidr("203.0.113.9", "0.0.0.0/4294967296"));   // == /0
+// client_ip.h ipInCidr used to parse the prefix with std::stoul cast to
+// `unsigned`, so 2^32 + n silently became /n and "0x8" became /0 — a typo'd
+// FILEENGINE_TRUSTED_PROXIES entry trusted every peer. An out-of-range or
+// non-decimal prefix now matches nothing, and isValidCidr refuses it (main.cpp
+// refuses to start on such an entry).
+TEST(Fuzz, CidrPrefixIsParsedStrictly) {
+    EXPECT_FALSE(httpbridge::ipInCidr("10.1.2.3", "10.0.0.0/4294967304"));     // was /8
+    EXPECT_FALSE(httpbridge::ipInCidr("203.0.113.9", "0.0.0.0/4294967296"));   // was /0
     EXPECT_FALSE(httpbridge::isTrustedProxy("203.0.113.9", {"10.0.0.0/4294967296"}));
-    // Trailing garbage is accepted the same way: stoul("0x8") reads "0", so a
-    // hex-looking typo is /0 and trusts every peer.
-    EXPECT_FALSE(httpbridge::ipInCidr("203.0.113.9", "10.0.0.0/0x8"));
+    EXPECT_FALSE(httpbridge::ipInCidr("203.0.113.9", "10.0.0.0/0x8"));          // was /0
+    for (const std::string bad : {"10.0.0.0/33", "10.0.0.0/", "10.0.0.0/-1", "10.0.0.0/ 8", "10.0.0.0/8x",
+                                  "10.0.0.0/0x8", "10.0.0.0/4294967304", "10.0.0.0/0008", "::/129", "fd00::/1000",
+                                  "not-an-ip", "", "/8"}) {
+        EXPECT_FALSE(httpbridge::isValidCidr(bad)) << fuzz::show(bad);
+        EXPECT_FALSE(httpbridge::ipInCidr("10.1.2.3", bad)) << fuzz::show(bad);
+    }
+    std::string why;
+    EXPECT_FALSE(httpbridge::isValidCidr("10.0.0.0/33", &why));
+    EXPECT_NE(why.find("prefix"), std::string::npos) << why;
+    for (const std::string good : {"10.0.0.0/8", "10.0.0.0/0", "10.0.0.0/32", "127.0.0.1", "::1", "fd00::/8",
+                                   "::/128", "::/0"})
+        EXPECT_TRUE(httpbridge::isValidCidr(good)) << fuzz::show(good);
+    EXPECT_TRUE(httpbridge::ipInCidr("10.1.2.3", "10.0.0.0/8"));
+    EXPECT_TRUE(httpbridge::ipInCidr("fd00::5", "fd00::/8"));
+    EXPECT_TRUE(httpbridge::ipInCidr("fd00::5", "fd00::/128") == false);
+    EXPECT_TRUE(httpbridge::ipInCidr("203.0.113.9", "0.0.0.0/0"));   // an explicit /0 still means "all"
 }
 
-// zip_stream.h writes the entry path length into the 16-bit name-length field
-// (put16(name.size())) but appends the WHOLE name, so a path over 65535 bytes
-// yields a corrupt archive: every reader misparses everything after it. A deep
-// tree of long names gets there (e.g. 260 levels of 255-byte names). The writer
-// should refuse such an entry (beginFile -> false) rather than emit garbage.
-TEST(Fuzz, DISABLED_KnownBug_ZipEntryPathOver65535BytesCorruptsTheArchive) {
+// zip_stream.h used to write the path length into the 16-bit name-length field
+// but append the WHOLE name, so a path over 65535 bytes corrupted the archive.
+// The writer now refuses such an entry (and stays usable), and the archive walk
+// skips it into the report like any other unarchivable member.
+TEST(Fuzz, ZipEntryPathOver65535BytesIsRefused) {
     using namespace httpbridge::zip;
     std::string out;
     Writer w([&out](const char* p, size_t n) { out.append(p, n); return true; });
-    const std::string longPath(70000, 'a');
-    if (!w.beginFile(longPath)) SUCCEED() << "refused, as it should be";
-    else {
-        ASSERT_TRUE(w.endFile());
-        ASSERT_TRUE(w.finish());
-        const size_t eocd = out.size() - 22;
-        const uint32_t cdOff = static_cast<uint8_t>(out[eocd + 16]) | static_cast<uint8_t>(out[eocd + 17]) << 8 |
-                               static_cast<uint8_t>(out[eocd + 18]) << 16 | static_cast<uint32_t>(static_cast<uint8_t>(out[eocd + 19])) << 24;
-        const uint16_t nameLen = static_cast<uint16_t>(static_cast<uint8_t>(out[cdOff + 28]) | static_cast<uint8_t>(out[cdOff + 29]) << 8);
-        EXPECT_EQ(nameLen, longPath.size()) << "the header claims a " << nameLen << "-byte name";
-    }
+    EXPECT_FALSE(w.beginFile(std::string(70000, 'a')));
+    EXPECT_FALSE(w.beginFile(std::string(65536, 'a')));
+    EXPECT_FALSE(w.addDirectory(std::string(65535, 'a')));   // + "/" is 65536
+    EXPECT_FALSE(w.failed()) << "a refused name must not poison the writer";
+    EXPECT_TRUE(out.empty()) << "nothing may be written for a refused entry";
+    EXPECT_TRUE(entryNameFits(std::string(65535, 'a'), false));
+    EXPECT_FALSE(entryNameFits(std::string(65535, 'a'), true));
+    // The writer still produces a valid archive afterwards, with a 65535-byte name.
+    const std::string maxPath(65535, 'b');
+    ASSERT_TRUE(w.beginFile(maxPath));
+    ASSERT_TRUE(w.data("x", 1));
+    ASSERT_TRUE(w.endFile());
+    ASSERT_TRUE(w.finish());
+    const size_t eocd = out.size() - 22;
+    const uint32_t cdOff = static_cast<uint8_t>(out[eocd + 16]) | static_cast<uint8_t>(out[eocd + 17]) << 8 |
+                           static_cast<uint8_t>(out[eocd + 18]) << 16 | static_cast<uint32_t>(static_cast<uint8_t>(out[eocd + 19])) << 24;
+    const uint16_t nameLen = static_cast<uint16_t>(static_cast<uint8_t>(out[cdOff + 28]) | static_cast<uint8_t>(out[cdOff + 29]) << 8);
+    EXPECT_EQ(nameLen, maxPath.size());
+    EXPECT_EQ(out.compare(cdOff + 46, maxPath.size(), maxPath), 0);
 }
