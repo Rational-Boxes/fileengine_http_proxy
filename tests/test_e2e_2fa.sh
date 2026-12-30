@@ -106,9 +106,19 @@ if [ -n "$full" ]; then
 fi
 
 echo "=== step 5: negative — a wrong code is rejected ==="
-nc="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-      -d "{\"mfa_token\":\"$mtok\",\"method\":\"totp\",\"code\":\"000000\"}" "$BRIDGE/v1/auth/2fa")"
-chk 401 "$nc" "wrong TOTP rejected at /v1/auth/2fa"
+# A FRESH challenge: $mtok was already redeemed in step 4, so a 401 for it may
+# only say "challenge spent" and never reached the code check at all.
+ch2="$(curl -s -u "$USER:$PASS" -X POST "$BRIDGE/v1/auth/token")"
+mtok2="$(printf '%s' "$ch2" | jget mfa_token)"
+# Not the current code: a wrong code that happens to be right is not a negative.
+wrong="000000"; [ "$(totp "$secret")" = "$wrong" ] && wrong="999999"
+if [ -z "$mtok2" ]; then
+    printf '  \033[31m✗\033[0m no fresh mfa_token for the negative check: %s\n' "$ch2"; FAILN=$((FAILN+1))
+else
+    nc="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+          -d "{\"mfa_token\":\"$mtok2\",\"method\":\"totp\",\"code\":\"$wrong\"}" "$BRIDGE/v1/auth/2fa")"
+    chk 401 "$nc" "wrong TOTP rejected at /v1/auth/2fa (fresh challenge)"
+fi
 
 echo "=== cleanup: disable 2FA (idempotent re-runs) ==="
 if [ -n "${full:-}" ]; then

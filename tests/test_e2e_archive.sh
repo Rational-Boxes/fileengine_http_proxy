@@ -159,6 +159,9 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/files/$TOP/content?ticke
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $T" "$BASE/v1/whoami")
 [ "$code" = "401" ] && ok "archive ticket as a bearer -> 401" || bad "ticket as bearer" "got $code"
 DT=$(curl -s "${A[@]}" -X POST "$BASE/v1/files/$SLASHF/download-ticket" | field ticket)
+# An empty ticket is refused with 401 too, so the check below proved nothing
+# unless a real download ticket was minted.
+[ -n "$SLASHF" ] && [ -n "$DT" ] && ok "minted a file download ticket" || bad "mint download ticket" "file '$SLASHF' ticket '$DT'"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/dirs/$SLASHF/archive?ticket=$DT")
 [ "$code" = "401" ] && ok "file download ticket on the archive route -> 401" || bad "download ticket on archive" "got $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" "$BASE/v1/dirs/$SLASHF/archive")

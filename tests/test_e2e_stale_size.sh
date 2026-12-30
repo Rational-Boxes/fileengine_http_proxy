@@ -115,6 +115,11 @@ for sz in 90000 110000; do
             && ok "a closed range within the real content is served exactly" \
             || bad "closed range, size $sz" "code $CODE exit $EXIT len $LEN"
     fi
+    # "broken" accepts curl 52/56 (empty reply / reset) — exactly what a bridge
+    # that CRASHED on the stale size produces too. The door must still be up.
+    alive=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${H[@]}" "$BASE/v1/whoami")
+    [ "$alive" = 200 ] && ok "the bridge is still serving after the broken transfers" \
+                       || bad "bridge alive after size $sz" "whoami -> $alive (did it crash?)"
     fetch "$BASE/v1/files/$F/versions/$V"
     [ "$CODE" = 200 ] && [ "$EXIT" = 0 ] && same_as 0 100000 \
         && ok "the version route (chunked) is complete regardless" || bad "version route, size $sz" "code $CODE exit $EXIT len $LEN"

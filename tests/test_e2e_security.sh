@@ -52,13 +52,16 @@ code_for() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 echo "[C2] empty-password bind must be rejected"
 emptyauth=$(b64 "${VICTIM}:")
 code=$(code_for -H "Authorization: Basic ${emptyauth}" -X POST "$BASE/v1/auth/token")
+# C2 is FIXED (ldap_authenticator.cpp rejects an empty password before the
+# bind). As a non-strict "expected fail" a regression here printed a yellow
+# warning and the suite still passed; it is a hard failure now.
 if [ "$code" = "401" ]; then ok "empty password -> 401 (rejected)"
-else xfail "empty password should be 401, got $code (finding C2: add empty-password guard before ldap bind)" ; fi
+else bad "empty password must be 401 (C2 regression: unauthenticated LDAP bind)" "got $code" ; fi
 
 # also via a normal resource endpoint
 code=$(code_for -H "Authorization: Basic ${emptyauth}" "$BASE/v1/whoami")
 if [ "$code" = "401" ]; then ok "whoami with empty password -> 401"
-else xfail "whoami empty password should be 401, got $code (C2)"; fi
+else bad "whoami with empty password must be 401 (C2 regression)" "got $code"; fi
 
 # ---- baseline: unauthenticated access is rejected (regression guard) -----
 echo "[auth] unauthenticated requests rejected"
@@ -138,7 +141,12 @@ fi
 echo "[jwt] forged/tampered bearer tokens rejected"
 if [ -n "$TOKEN" ]; then
     # tamper: flip the last char of the signature segment
-    tampered="${TOKEN%?}$( [ "${TOKEN: -1}" = "A" ] && echo B || echo A )"
+    # Flip the FIRST signature character. The last one of a 43-char HS256
+    # signature carries only 4 significant bits, so A<->B changed a padding bit
+    # a lenient decoder ignores — the "tampered" token could be the same token.
+    sig="${TOKEN##*.}"; head_="${TOKEN%.*}"
+    c0="${sig:0:1}"; [ "$c0" = "A" ] && n0="Q" || n0="A"
+    tampered="${head_}.${n0}${sig:1}"
     code=$(code_for -H "Authorization: Bearer $tampered" "$BASE/v1/whoami")
     [ "$code" = "401" ] && ok "tampered signature -> 401" || bad "tampered token -> 401" "got $code"
 
@@ -156,11 +164,14 @@ fi
 # is denied. (Read-by-default may still surface default-readable nodes — see M3.)
 echo "[M3] foreign X-Tenant confers no privilege"
 if [ -n "$TOKEN" ]; then
-    code=$(code_for -H "Authorization: Bearer $TOKEN" -H 'X-Tenant: some-other-tenant' \
+    # This POSTed to "/v1/dirs/" (no uid) and accepted 404 — the answer for a
+    # route that does not exist, whatever the tenant check does. Target the real
+    # root and require the membership refusal (403, as test_e2e.sh pins for M3).
+    code=$(code_for -H "Authorization: Bearer $TOKEN" -H 'X-Tenant: someothertenant' \
                     -H 'Content-Type: application/json' -d '{"name":"x"}' \
-                    -X POST "$BASE/v1/dirs/")
-    if [ "$code" = "403" ] || [ "$code" = "404" ]; then ok "write to foreign tenant root -> $code (denied)"
-    else bad "write to foreign tenant -> denied" "got $code (review M3 tenant-membership check)"; fi
+                    -X POST "$BASE/v1/dirs/00000000-0000-0000-0000-000000000000")
+    if [ "$code" = "403" ]; then ok "write to foreign tenant root -> 403 (denied)"
+    else bad "write to foreign tenant -> 403" "got $code (review M3 tenant-membership check)"; fi
 fi
 
 echo "----------------------------------------------------------"
