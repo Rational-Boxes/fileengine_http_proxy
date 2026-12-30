@@ -46,9 +46,20 @@ std::string calculateDigestResponse(const std::string& ha1, const std::string& n
 // Utility functions for tenant extraction
 std::string extractTenantFromHostname(const std::string& hostname);
 
-// Resolve the tenant for a request: an explicit X-Tenant header wins; otherwise
-// the host's leading subdomain label; otherwise "default". Pure form of the
-// bridge's per-request tenant precedence (no Poco request needed).
+// The tenant-name rule for any tenant taken from a request (Host label,
+// X-Tenant, assertion claim): lower-cased, it must fully match [a-z0-9_]+ (the
+// console's tenant-id rule). Returns the lower-cased name, or "" if it is not one.
+std::string normalizeTenantName(const std::string& name);
+
+// True for a present X-Tenant header that breaks the tenant-name rule. The
+// door answers such a request 400 before authenticating it.
+bool isMalformedTenantHeader(const std::string& x_tenant_header);
+
+// Resolve the tenant for a request: an explicit X-Tenant header wins (lower-cased);
+// otherwise the host's leading subdomain label; otherwise "default". A reserved
+// header is ignored. A header that breaks the tenant-name rule answers "" —
+// the only empty answer — and the caller must refuse the request (400).
+// Pure form of the bridge's per-request tenant precedence (no Poco request needed).
 std::string resolveTenant(const std::string& x_tenant_header, const std::string& host);
 
 // Labels that can never be a tenant. "www" is conventional; the sign-in label

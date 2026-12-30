@@ -159,3 +159,47 @@ TEST(AssertionVerify, AmrDefaultsEmptyWhenAbsent) {
     ASSERT_TRUE(verifyIntegrationAssertion(RS256_ASSERTION, ISS, AUD, RSA_PUB_PEM, c, err, PAST)) << err;
     EXPECT_TRUE(c.amr.empty());
 }
+
+namespace {
+// A third keypair whose assertions carry tenant claims that test the
+// tenant-name rule: "x,ou=other" (DN specials) and "ACME" (a case variant).
+static const char* TENANT_PUB_PEM =
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxCwrJfqCnwXNFJeDS6v3\n"
+    "VgDxESWIvYjDSTHmJMgVJwIquvGIrbBYXQYgdXfxAy0/AdlNW7fqkMaPehWaKGRf\n"
+    "YYPgP/yIwkp1RI43Xr51JdmqR/kaOJZmNlqHe70K0JyMnSLYaQIvg6bp/r3OnWMf\n"
+    "l4v9ebJvtv7eurkyMybLoN59RGDcvianxFQ5iRg9LUUTHEZnt6NE/qnaNL9c9K7u\n"
+    "a7bjr5MI6sUbrbt8LD1fak2FZiSO6WlF8ebdh9iqJthrU+7eN85FK/JVSCTnn1i8\n"
+    "EJD6YrEr1Qo+BKoiIV7MwjqE55oDbPdk99EOIdO2tzyWRVcRDd+Lr9mLkVXh3D8h\n"
+    "qwIDAQAB\n"
+    "-----END PUBLIC KEY-----\n";
+static const char* BAD_TENANT_ASSERTION =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhY21lLWludGVncmF0aW9uIiwic3ViIjoiYWxpY2VAYWNtZSIsImF"
+    "1ZCI6Imh0dHBzOi8vZmlsZXMuZXhhbXBsZS5jb20vdjEvYXV0aC9leGNoYW5nZSIsImV4cCI6MjAwMDAwMDAwMCwiaWF0IjoxNzA"
+    "wMDAwMDAwLCJqdGkiOiJ0bi1iYWQiLCJ0ZW5hbnQiOiJ4LG91PW90aGVyIiwidG9rZW5fdHlwZSI6ImRlbGVnYXRlZCJ9.Yzcvw2"
+    "yHM80bfmK7baD_PI9-STgvyL-a5LtKLy5nqC3WMjW-j5xjzjVFyG0xaQfUgxthwvc2giAge1jAdtirQGeWcB90cbUXjNp-t8e9-d"
+    "JgJN5VzpRZWOSNhQ7_RXjI1n09gPkYOxUHPocqQE5d6g1LJPOjXYPxFNNHKCyQnA86rXQfRvw6l6bS7bobtocUv2g0KfvRUZIwKV"
+    "7h_-O-J66gpL2s8NqsaRdXLj8wK37ZDm56HvYtCSlYrgOKnrPXrfyVc_yoyKZc7fb-Zbz6Rr0toPLQLhd_ghIoSCIJT3pgJJoM1h"
+    "cX0b2n74AY30C5ylE9c8iVZMEsqSiblCHRZg";
+static const char* UPPER_TENANT_ASSERTION =
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhY21lLWludGVncmF0aW9uIiwic3ViIjoiYWxpY2VAYWNtZSIsImF"
+    "1ZCI6Imh0dHBzOi8vZmlsZXMuZXhhbXBsZS5jb20vdjEvYXV0aC9leGNoYW5nZSIsImV4cCI6MjAwMDAwMDAwMCwiaWF0IjoxNzA"
+    "wMDAwMDAwLCJqdGkiOiJ0bi1jYXNlIiwidGVuYW50IjoiQUNNRSIsInRva2VuX3R5cGUiOiJkZWxlZ2F0ZWQifQ.TJY-SL4qfJap"
+    "itWsd3yDZl7m5vzJ_OzdbkzhRGekWwc7pSUsi4c_fw4ToAMd3FU0CCmhJXfhvlU1jETwX1SwM-H10kxXsRom-5QW9hj64VgpTR_Q"
+    "3EQA_xI4XufUK2xGvb6LRe0Hrk948Laq1z_xBxLZ9qDx1Sj4FxBoFcGe4f90kr0jh1CBCqKvuqNB4tc_grjC1xqxn0dBpbTV8ZeI"
+    "ipq0lTzvga-otYTamN1AGKMk-ZZIGknyFeRAjSAtFHCc5oXHLdHzOJ6VzmWOvkH3hXHYdXm6vaD1J2xCmzbs1f7Zzt5RiQd4qkVC"
+    "3YldP66P2LREMJgwK0vvyTuGRARvPA";
+}  // namespace
+
+// The tenant claim obeys the tenant-name rule: a value with DN specials is
+// refused (never minted into a session), a case variant is lower-cased.
+TEST(AssertionVerify, TenantClaimMustBeATenantName) {
+    IntegrationClaims c; std::string err;
+    EXPECT_FALSE(verifyIntegrationAssertion(BAD_TENANT_ASSERTION, ISS, AUD, TENANT_PUB_PEM, c, err, PAST));
+    EXPECT_NE(err.find("tenant"), std::string::npos) << err;
+    EXPECT_TRUE(c.tenant.empty()) << c.tenant;
+    IntegrationClaims u; err.clear();
+    ASSERT_TRUE(verifyIntegrationAssertion(UPPER_TENANT_ASSERTION, ISS, AUD, TENANT_PUB_PEM, u, err, PAST)) << err;
+    EXPECT_EQ(u.tenant, "acme");
+    EXPECT_EQ(u.subject, "alice@acme");
+}

@@ -170,6 +170,17 @@ private:
     std::set<std::string> taken_;
 };
 
+// The name-length fields of the local and central headers are 16 bits, so an
+// entry path (a directory's includes its trailing '/') can be at most 65535
+// bytes. A longer one cannot be represented at all: writing it would put a
+// truncated length in front of the whole name and every reader would misparse
+// everything after it. Callers skip such a member (and name it in the report),
+// and the writer refuses it as a backstop.
+constexpr size_t kMaxEntryNameBytes = 0xFFFF;
+inline bool entryNameFits(const std::string& path, bool dir) {
+    return path.size() + (dir ? 1 : 0) <= kMaxEntryNameBytes;
+}
+
 // ---- the writer ------------------------------------------------------------
 // Returns false when the receiver is gone; every method then refuses further
 // work, and the caller must ABORT the transfer rather than finish it — a ZIP
@@ -184,6 +195,7 @@ public:
     // slash (the writer adds it — that is how a ZIP marks a directory).
     bool addDirectory(const std::string& path, int64_t mtime = 0) {
         if (open_ || failed_) return false;
+        if (!entryNameFits(path, true)) return false;   // refused; the writer stays usable
         Entry e;
         e.name = path + "/";
         e.dir = true;
@@ -200,6 +212,7 @@ public:
     // whether the entry is written as zip64 — see the header comment.
     bool beginFile(const std::string& path, int64_t mtime = 0, uint64_t sizeHint = 0) {
         if (open_ || failed_) return false;
+        if (!entryNameFits(path, false)) return false;  // refused; the writer stays usable
         Entry e;
         e.name = path;
         e.dos = dosTimeFromUnix(mtime);

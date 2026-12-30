@@ -186,13 +186,16 @@ target_link_libraries(oidc_tests
 add_test(NAME oidc_tests COMMAND oidc_tests)
 
 # --- integration-assertion (RFC 7523; RS256/ES256 vs imported PEM key) suite ---
-add_executable(assertion_tests tests/test_main.cpp tests/test_assertion_verify.cpp src/assertion_verify.cpp)
+add_executable(assertion_tests tests/test_main.cpp tests/test_assertion_verify.cpp src/assertion_verify.cpp
+               src/utils.cpp)  # the tenant-name rule (webdav::normalizeTenantName)
 target_include_directories(assertion_tests PRIVATE include)
 target_compile_features(assertion_tests PRIVATE cxx_std_17)
 target_link_libraries(assertion_tests
     Poco::JSON
+    Poco::Net
     Poco::Crypto      # OpenSSL EVP/RSA/ECDSA for assertion signature verification
     Poco::Foundation
+    ZLIB::ZLIB
     Threads::Threads
     GTest::gtest
 )
@@ -215,21 +218,10 @@ target_link_libraries(fuzz_tests
     GTest::gtest
 )
 add_test(NAME fuzz_tests COMMAND fuzz_tests)
-# Pinned product defects: DISABLED_KnownBug_* tests run here and are EXPECTED to
-# fail. When the defect is fixed the test passes, this entry fails, and the pin
-# must be turned into an ordinary test (drop DISABLED_ and this entry).
-add_test(NAME known_bug_url_decode_invalid_escape
-         COMMAND fuzz_tests --gtest_also_run_disabled_tests
-                 --gtest_filter=Fuzz.DISABLED_KnownBug_UrlDecodeInventsBytesForInvalidEscapes)
-set_tests_properties(known_bug_url_decode_invalid_escape PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
-add_test(NAME known_bug_cidr_prefix_wraps
-         COMMAND fuzz_tests --gtest_also_run_disabled_tests
-                 --gtest_filter=Fuzz.DISABLED_KnownBug_CidrPrefixWrapsModulo2To32)
-set_tests_properties(known_bug_cidr_prefix_wraps PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
-add_test(NAME known_bug_zip_long_path
-         COMMAND fuzz_tests --gtest_also_run_disabled_tests
-                 --gtest_filter=Fuzz.DISABLED_KnownBug_ZipEntryPathOver65535BytesCorruptsTheArchive)
-set_tests_properties(known_bug_zip_long_path PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
+# Pinned product defects: a DISABLED_KnownBug_* test run with
+# --gtest_also_run_disabled_tests as a `known_bug_*` entry with WILL_FAIL TRUE.
+# None is open: the three found by the hardening pass were fixed on
+# fix/hardening-findings and are now ordinary fuzz_tests cases.
 
 # ---------------------------------------------------------------------------
 # Service-token coverage: asserts that every outbound gRPC ClientContext in the

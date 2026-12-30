@@ -13,6 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+#include "client_ip.h"
 #include "http_server.h"
 #include "tenant_role_policy.h"
 #include "utils.h"
@@ -94,7 +95,15 @@ int main() {
         std::string proxies = webdav::getEnvOrDefault("FILEENGINE_TRUSTED_PROXIES", "");
         for (auto& p : webdav::splitString(proxies, ',')) {
             std::string t = webdav::trim(p);
-            if (!t.empty()) cfg.trusted_proxies.push_back(t);
+            if (t.empty()) continue;
+            // Fatal: a malformed entry used to be read leniently (a 2^32+n or
+            // "0x8" prefix became a wider network and trusted every peer).
+            std::string why;
+            if (!httpbridge::isValidCidr(t, &why)) {
+                webdav::errorLog("FATAL: FILEENGINE_TRUSTED_PROXIES entry \"" + t + "\" " + why);
+                return 1;
+            }
+            cfg.trusted_proxies.push_back(t);
         }
     }
     cfg.token_ttl = std::stoi(webdav::getEnvOrDefault("TOKEN_TTL_SECONDS", "900"));
@@ -180,7 +189,13 @@ int main() {
     }
     for (auto& ip : webdav::splitString(webdav::getEnvOrDefault("INTEGRATION_ALLOWED_IPS", ""), ',')) {
         const std::string t = webdav::trim(ip);
-        if (!t.empty()) cfg.integration_allowed_ips.push_back(t);
+        if (t.empty()) continue;
+        std::string why;
+        if (!httpbridge::isValidCidr(t, &why)) {
+            webdav::errorLog("FATAL: INTEGRATION_ALLOWED_IPS entry \"" + t + "\" " + why);
+            return 1;
+        }
+        cfg.integration_allowed_ips.push_back(t);
     }
     cfg.sso_handoff_ttl = std::stoi(webdav::getEnvOrDefault("SSO_HANDOFF_TTL_SECONDS", "60"));
     cfg.integration_allow_service =
