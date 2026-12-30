@@ -152,7 +152,7 @@ It also includes splices and random bytes.
 
 Also checked: 1,000 iterations under 10 different seeds, all green.
 
-## 4. Product bugs found (pinned, not fixed)
+## 4. Product bugs found (pinned; all three fixed on fix/hardening-findings, see section 6)
 
 Each is a `DISABLED_KnownBug_*` gtest run by a `known_bug_*` ctest entry with
 `WILL_FAIL TRUE`. That entry passes while the bug exists and fails once the bug is
@@ -189,3 +189,65 @@ fixed. When that happens, enable the test and delete the entry.
   cover the unauthenticated surface hermetically.
 - `ipInCidr` should parse the prefix strictly: all digits, 0..32 or 0..128. The same
   code exists in webdav_bridge, where the impact is larger (see its report).
+
+## 6. Resolved (fix/hardening-findings)
+
+Branch `fix/hardening-findings` from `master` (e673885), 2026-12-30. Each former
+`known_bug_*` entry is gone and its test is an ordinary `fuzz_tests` case asserting
+the correct behaviour.
+
+| bug | fix | test (now ordinary) |
+|---|---|---|
+| 1. CIDR prefix wraps modulo 2^32 (P0) | `include/client_ip.h`: `parseCidrPrefix` accepts only 1-3 decimal digits, <=32 (v4) / <=128 (v6); anything else matches nothing. New `isValidCidr`. `src/main.cpp` refuses to start on a malformed `FILEENGINE_TRUSTED_PROXIES` or `INTEGRATION_ALLOWED_IPS` entry. | `Fuzz.CidrPrefixIsParsedStrictly`; the `CidrMatchingFailsClosedOnGarbage` property now requires a strict prefix for any match |
+| 2. ZIP entry paths over 65,535 bytes (P1) | `include/zip_stream.h`: `entryNameFits` / `kMaxEntryNameBytes`; `beginFile` and `addDirectory` refuse an over-long name without poisoning the writer. `src/http_server.cpp` archive walk skips such a member (a folder with its subtree) into the in-archive report, the same as an unreadable member. | `Fuzz.ZipEntryPathOver65535BytesIsRefused` |
+| 3. `urlDecode` invents bytes (P2) | `src/utils.cpp`: only `%` + two hex digits is decoded; anything else is kept literally. | `Fuzz.UrlDecodeKeepsInvalidEscapesLiterally` |
+
+Mutation harness: mutants M22-M26 added (CIDR length/range/decimal checks, ZIP name
+limit, urlDecode hex check). Result: **26 killed, 0 survived**.
+
+Counts after: ctest `-LE stress` 9/9 (the 3 `known_bug_*` entries removed), fuzz_tests
+26 cases (was 23 + 3 pins), security 110, http 56, zip 13 + 1 opt-in skip, denylist 40.
+Fuzz also passes at `FUZZ_ITERATIONS=1000` with seeds 1, 42 and 777.
+`tests/check_zip_stream.sh` (python, 7-Zip, Java readers) passes.
+
+### Integration runs (infra up 2026-12-30: Postgres :5434, LDAP :1389, Redis :6379, MinIO :9000)
+
+- `tests/test_oauth.sh`: 14/14 pass. Its own bridge on :8397 + mock IdP on :8398, torn
+  down by the script. The LDAP happy path still skips: by design the script points the
+  bridge at an unreachable LDAP, and no `mail=oauthuser@example.com` entry exists.
+- Every `test_e2e_*.sh` suite, `test_oauth_live.sh` and `load_stress` need the FileEngine
+  core (:50051) and a running bridge, which stay stopped. Not run. No gtest suite in this
+  repo talks to Postgres, Redis, LDAP or S3.
+- Startup refusal checked by hand: `FILEENGINE_TRUSTED_PROXIES=10.0.0.0/4294967296`
+  logs `FATAL: FILEENGINE_TRUSTED_PROXIES entry "10.0.0.0/4294967296" has an invalid
+  prefix (expected 0..32)` and exits 1 before binding.
+
+### Deploy notes
+
+- **`FILEENGINE_TRUSTED_PROXIES`** and **`INTEGRATION_ALLOWED_IPS`**: a malformed entry
+  (not an IP, a prefix over 32/128, a non-decimal or empty prefix such as `/0x8`, `/ 8`,
+  `/`, `/0008`) now **refuses startup** with a `FATAL:` line naming the key and the
+  entry. This matches how the bridge already treats bad security config
+  (`LOGIN_SUBDOMAIN`, `FILEENGINE_JWT_SECRET`). Check both values in production before
+  deploying. (Skipping a bad entry was rejected: for `INTEGRATION_ALLOWED_IPS`, an empty
+  list means "no restriction", so skipping could fail open.)
+- A folder ZIP containing a path over 65,535 bytes used to be corrupt; it now omits that
+  member and lists it under the archive's report entry.
+
+### Decisions needed
+
+- **Tenant label rule.** The webdav_bridge report (and the fix brief) say http_bridge
+  accepts only plain `[a-z0-9_]` tenant labels. It does not: `extractTenantFromHostname`
+  only drops the port, splits on `-`, and refuses empty, reserved and all-digit labels,
+  so `x,ou=other.example.com` yields tenant `x,ou=other` here too; `resolveTenant` also
+  honours any non-reserved `X-Tenant` header verbatim. webdav_bridge now applies the
+  strict rule (case-folded, `[a-z0-9_]`, else the default tenant). Options: (a) apply
+  the same rule to both the host label and `X-Tenant` here (recommended: same rule in
+  both doors, and the console already forbids anything else in tenant ids); (b) leave
+  http_bridge as is. Not changed here because it changes tenant resolution on the main
+  door (an `X-Tenant` with upper case or other bytes would stop being honoured) and the
+  brief named only webdav for it.
+
+### Still open
+
+- Section 5 gaps are unchanged (no in-process handler harness; e2e suites need the stack).
