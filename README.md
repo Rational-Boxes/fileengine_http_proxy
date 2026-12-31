@@ -105,6 +105,14 @@ for full schemas.
 
 Errors are `{"error": "..."}` with the mapped status (`400/401/403/404/409/413/503`).
 
+Roles live in the directory (LDAP). The role routes read it directly and send
+every write to ldap_manager's `/v1/admin/roles` API as the caller, so the rules
+are the admin console's: tenant admins only, no reserved or system names, the
+administrators guards, an audit record and the access-granted email. This door
+additionally refuses grants into `administrators` and `erasure_admins`; those
+stay with the tenant admin console. A refusal carries ldap_manager's reason and
+status. Role writes need `LDAP_MANAGER_URL`; without it they answer 503.
+
 ## Configuration
 
 | Variable | Default | Meaning |

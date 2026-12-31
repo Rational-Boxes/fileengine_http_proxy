@@ -19,6 +19,7 @@
 #include "utils.h"
 #include "jwt.h"
 #include "tenant_state_policy.h"
+#include "role_forward.h"
 #include "tenant_role_policy.h"
 #include "token_roles.h"
 #include "http_client.h"
@@ -535,16 +536,21 @@ private:
         if (res0 == "tenants" && segs.size() == 2 && method == "GET") return listTenants(resp, id);
         if (res0 == "storage" && segs.size() == 2 && method == "GET")  return storageUsage(resp, id);
         if (res0 == "sync" && segs.size() == 2 && method == "POST")    return triggerSync(resp, id);
+        // Role names and uids arrive percent-encoded (`ann%40x.com`, `a%20b`);
+        // decoded ONCE here, so every role route below works on the real name.
         if (res0 == "roles") {
+            using fileengine::role_forward::decodeSegment;
+            const std::string role = segs.size() >= 3 ? decodeSegment(segs[2]) : "";
+            const std::string user = segs.size() >= 5 ? decodeSegment(segs[4]) : "";
             if (segs.size() == 2 && method == "GET")    return getAllRoles(resp, id);
             if (segs.size() == 2 && method == "POST")   return createRole(req, resp, id);
-            if (segs.size() == 3 && method == "DELETE") return deleteRole(resp, id, segs[2]);
-            if (segs.size() == 4 && segs[3] == "users" && method == "GET") return getUsersForRole(req, resp, id, segs[2]);
-            if (segs.size() == 5 && segs[3] == "users" && method == "PUT")    return assignUserToRole(resp, id, segs[2], segs[4]);
-            if (segs.size() == 5 && segs[3] == "users" && method == "DELETE") return removeUserFromRole(resp, id, segs[2], segs[4]);
+            if (segs.size() == 3 && method == "DELETE") return deleteRole(resp, id, role);
+            if (segs.size() == 4 && segs[3] == "users" && method == "GET") return getUsersForRole(req, resp, id, role);
+            if (segs.size() == 5 && segs[3] == "users" && method == "PUT")    return assignUserToRole(resp, id, role, user);
+            if (segs.size() == 5 && segs[3] == "users" && method == "DELETE") return removeUserFromRole(resp, id, role, user);
         }
         if (res0 == "users" && segs.size() == 4 && segs[3] == "roles" && method == "GET") {
-            return getRolesForUser(resp, id, segs[2]);
+            return getRolesForUser(resp, id, fileengine::role_forward::decodeSegment(segs[2]));
         }
         if (res0 == "principals" && segs.size() == 2 && method == "GET") {
             return searchPrincipals(req, resp, id);
@@ -1548,118 +1554,119 @@ private:
         sendJson(resp, HTTPResponse::HTTP_OK, body);
     }
 
+    // ---- role WRITES: forwarded to ldap_manager --------------------------
+    // The directory is the authority for roles and membership, and ldap_manager
+    // is its one writer: it holds the tenant-admin check, the reserved/system
+    // name rule, the administrators guards, the role-name rule, the audit
+    // write-ahead and the access-granted email. These routes used to write the
+    // core's role table instead, which nothing reads, so a created role or a
+    // grant answered success and then never appeared anywhere.
+    //
+    // The one check kept here is refuseReservedRole: it is STRICTER than
+    // ldap_manager's (it also refuses administrators / erasure_admins), so the
+    // REST door grants neither admin nor erasure rights. Those stay with the
+    // tenant admin console.
     void createRole(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id) {
-        if (!requireTenantAdmin(id, resp)) return;
         std::string role = jsonField(readBody(req), "role");
         if (role.empty()) return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"missing 'role'"})");
         if (refuseReservedRole(id, role, resp)) return;
-        fileengine_rpc::CreateRoleRequest rq;
-        rq.set_role(role);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->createRole(rq);
-        if (r.success()) sendJson(resp, HTTPResponse::HTTP_CREATED, "{\"role\":\"" + jsonEscape(role) + "\"}");
-        else mapError(resp, r.error());
+        Poco::JSON::Object body;
+        body.set("name", role);
+        std::ostringstream os; body.stringify(os);
+        forwardRoleWrite(resp, id, "POST", "", os.str(), HTTPResponse::HTTP_CREATED,
+                         "{\"role\":\"" + jsonEscape(role) + "\"}");
     }
 
     void deleteRole(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& role) {
-        if (!requireTenantAdmin(id, resp)) return;
         if (refuseReservedRole(id, role, resp)) return;
-        fileengine_rpc::DeleteRoleRequest rq;
-        rq.set_role(role);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->deleteRole(rq);
-        if (r.success()) sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
-        else mapError(resp, r.error());
-    }
-
-    // The role routes READ from the directory, which is the authority for roles
-    // and membership. The core keeps no role membership of its own (roles
-    // travel on each request), so asking it answered "no roles" / "nobody" —
-    // and its role registry never saw roles created in the directory. Scoped to
-    // the caller's tenant; reserved names are never listed. Only a bridge run
-    // without a directory falls back to the core.
-    void getAllRoles(HTTPServerResponse& resp, const AuthIdentity& id) {
-        if (ldap_) {
-            sendJson(resp, HTTPResponse::HTTP_OK,
-                     "{\"roles\":" + jsonArray(ldap_->listRoles(id.tenant)) + "}");
-            return;
-        }
-        fileengine_rpc::GetAllRolesRequest rq;
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->getAllRoles(rq);
-        if (!r.success()) return mapError(resp, r.error());
-        std::vector<std::string> v(r.roles().begin(), r.roles().end());
-        sendJson(resp, HTTPResponse::HTTP_OK, "{\"roles\":" + jsonArray(v) + "}");
+        forwardRoleWrite(resp, id, "DELETE", "/" + fileengine::role_forward::encodeSegment(role), "");
     }
 
     void assignUserToRole(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& role, const std::string& user) {
-        if (!requireTenantAdmin(id, resp)) return;
         if (refuseReservedRole(id, role, resp)) return;
-        fileengine_rpc::AssignUserToRoleRequest rq;
-        rq.set_user(user);
-        rq.set_role(role);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->assignUserToRole(rq);
-        if (r.success()) sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
-        else mapError(resp, r.error());
+        Poco::JSON::Object body;
+        body.set("uid", user);
+        std::ostringstream os; body.stringify(os);
+        forwardRoleWrite(resp, id, "POST", "/" + fileengine::role_forward::encodeSegment(role) + "/members", os.str());
     }
 
     void removeUserFromRole(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& role, const std::string& user) {
-        if (!requireTenantAdmin(id, resp)) return;
         if (refuseReservedRole(id, role, resp)) return;
-        fileengine_rpc::RemoveUserFromRoleRequest rq;
-        rq.set_user(user);
-        rq.set_role(role);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->removeUserFromRole(rq);
-        if (r.success()) sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
-        else mapError(resp, r.error());
+        forwardRoleWrite(resp, id, "DELETE",
+                         "/" + fileengine::role_forward::encodeSegment(role) + "/members/" + fileengine::role_forward::encodeSegment(user), "");
+    }
+
+    // Send one role write to ldap_manager's /v1/admin/roles API as the caller.
+    // The caller is authenticated already (bearer, Basic or key session), so the
+    // bridge signs a 60-second token for that same identity and sign-in methods;
+    // ldap_manager verifies it like any session. Success answers okStatus/okBody
+    // (this door's own contract); a refusal passes ldap_manager's status through
+    // with its reason as {"error": ...}. Never falls back to the core table.
+    void forwardRoleWrite(HTTPServerResponse& resp, const AuthIdentity& id,
+                          const std::string& method, const std::string& path,
+                          const std::string& jsonBody,
+                          HTTPResponse::HTTPStatus okStatus = HTTPResponse::HTTP_NO_CONTENT,
+                          const std::string& okBody = "") {
+        if (cfg_.ldap_manager_url.empty()) {
+            return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
+                            R"({"error":"role administration unavailable: LDAP_MANAGER_URL is unset"})");
+        }
+        const std::string token = mintJwt(id.user, id.tenant, id.amr, nullptr, "",
+                                          id.service_key_id, id.service_key_gen, "",
+                                          kForwardTokenTtl);
+        std::map<std::string, std::string> headers{
+            {"Authorization", "Bearer " + token},
+            {"X-Tenant", id.tenant},
+            {"X-Forwarded-For", id.source_addr}};
+        HttpClient client(10);
+        HttpResult r = client.request(method, cfg_.ldap_manager_url + "/v1/admin/roles" + path,
+                                      jsonBody, "application/json", headers);
+        if (!r.ok) {
+            webdav::warnLog("role write: ldap_manager unreachable (" + r.error + ")");
+            return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
+                            R"({"error":"role administration unavailable"})");
+        }
+        if (r.status >= 200 && r.status < 300) {
+            if (okBody.empty()) return sendStatus(resp, okStatus);
+            return sendJson(resp, okStatus, okBody);
+        }
+        sendJson(resp, static_cast<HTTPResponse::HTTPStatus>(r.status),
+                 "{\"error\":\"" + jsonEscape(fileengine::role_forward::refusalDetail(r.body, r.status)) + "\"}");
+    }
+
+    static constexpr long kForwardTokenTtl = 60;
+
+    // ---- role READS: from the directory -----------------------------------
+    // Scoped to the caller's tenant; reserved names are never listed.
+    void getAllRoles(HTTPServerResponse& resp, const AuthIdentity& id) {
+        sendJson(resp, HTTPResponse::HTTP_OK,
+                 "{\"roles\":" + jsonArray(ldap_->listRoles(id.tenant)) + "}");
     }
 
     // GET /v1/roles/{role}/users[?limit=N] — the people in the role, in this
     // tenant (1..1000, default 500; "truncated" says there were more).
     void getUsersForRole(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id,
                          const std::string& role) {
-        if (ldap_) {
-            int limit = 500;
-            for (const auto& kv : Poco::URI(req.getURI()).getQueryParameters()) {
-                if (kv.first == "limit") { try { limit = std::stoi(kv.second); } catch (...) {} }
-            }
-            if (limit <= 0 || limit > 1000) limit = 500;
-            bool truncated = false;
-            auto users = ldap_->getRoleMembers(id.tenant, role, limit, &truncated);
-            sendJson(resp, HTTPResponse::HTTP_OK, "{\"users\":" + jsonArray(users) +
-                     ",\"truncated\":" + (truncated ? "true" : "false") + "}");
-            return;
+        int limit = 500;
+        for (const auto& kv : Poco::URI(req.getURI()).getQueryParameters()) {
+            if (kv.first == "limit") { try { limit = std::stoi(kv.second); } catch (...) {} }
         }
-        fileengine_rpc::GetUsersForRoleRequest rq;
-        rq.set_role(role);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->getUsersForRole(rq);
-        if (!r.success()) return mapError(resp, r.error());
-        std::vector<std::string> v(r.users().begin(), r.users().end());
-        sendJson(resp, HTTPResponse::HTTP_OK, "{\"users\":" + jsonArray(v) + "}");
+        if (limit <= 0 || limit > 1000) limit = 500;
+        bool truncated = false;
+        auto users = ldap_->getRoleMembers(id.tenant, role, limit, &truncated);
+        sendJson(resp, HTTPResponse::HTTP_OK, "{\"users\":" + jsonArray(users) +
+                 ",\"truncated\":" + (truncated ? "true" : "false") + "}");
     }
 
     // GET /v1/users/{user}/roles — that person's roles in THIS tenant, as the
     // doors resolve them (reserved names dropped, tenant_admin / erasure_admin
     // derived). [] for someone who is not a member here.
     void getRolesForUser(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& user) {
-        if (ldap_) {
-            auto byTenant = ldap_->getRolesByTenant(user);
-            auto it = byTenant.find(id.tenant);
-            std::vector<std::string> roles;
-            if (it != byTenant.end()) roles = effectiveRoles(it->second);
-            sendJson(resp, HTTPResponse::HTTP_OK, "{\"roles\":" + jsonArray(roles) + "}");
-            return;
-        }
-        fileengine_rpc::GetRolesForUserRequest rq;
-        rq.set_user(user);
-        fillAuth(rq.mutable_auth(), id);
-        auto r = grpc_->getRolesForUser(rq);
-        if (!r.success()) return mapError(resp, r.error());
-        std::vector<std::string> v(r.roles().begin(), r.roles().end());
-        sendJson(resp, HTTPResponse::HTTP_OK, "{\"roles\":" + jsonArray(v) + "}");
+        auto byTenant = ldap_->getRolesByTenant(user);
+        auto it = byTenant.find(id.tenant);
+        std::vector<std::string> roles;
+        if (it != byTenant.end()) roles = effectiveRoles(it->second);
+        sendJson(resp, HTTPResponse::HTTP_OK, "{\"roles\":" + jsonArray(roles) + "}");
     }
 
     // GET /v1/principals?q=<prefix>&types=role,claim,user&limit=<n>
@@ -1690,7 +1697,7 @@ private:
 
         std::vector<std::string> roles, claims, users;
 
-        if (wantRoles && ldap_) {
+        if (wantRoles) {
             // Roles are LDAP groupOfNames under the tenant's subtree — the same set
             // authorization resolves from and the admin console manages. (Formerly
             // sourced from core's role registry, which never sees LDAP-created
@@ -2266,7 +2273,8 @@ private:
                         const std::string& aip = "",
                         const std::string& serviceKeyId = "",
                         const std::string& serviceKeyGen = "",
-                        const std::string& serviceKeyName = "") {
+                        const std::string& serviceKeyName = "",
+                        long ttlSeconds = 0) {
         auto byTenant = ldap_->getRolesByTenant(user);
         if (!serviceKeyId.empty())
             byTenant = fileengine::service_key::rolesForKeySession(byTenant, activeTenant);
@@ -2293,7 +2301,7 @@ private:
         claims->set("email", user);
         claims->set("tenant", tenant);
         claims->set("iat", static_cast<Poco::Int64>(now));
-        claims->set("exp", static_cast<Poco::Int64>(now + cfg_.token_ttl));
+        claims->set("exp", static_cast<Poco::Int64>(now + (ttlSeconds > 0 ? ttlSeconds : cfg_.token_ttl)));
         std::string jti = randomCodeVerifier();
         if (outJti) *outJti = jti;
         claims->set("jti", jti);

@@ -58,10 +58,12 @@ public:
     HttpResult postJson(const std::string& url, const std::string& json_body,
                         const std::map<std::string, std::string>& headers) const;
 
-private:
+    // Any method; the body (and its content type) is sent only when non-empty.
     HttpResult request(const std::string& method, const std::string& url,
                        const std::string& body, const std::string& content_type,
                        const std::map<std::string, std::string>& headers) const;
+
+private:
 
     int timeout_seconds_;
     long max_response_bytes_;
