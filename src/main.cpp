@@ -23,6 +23,7 @@
 #include <Poco/Net/RejectCertificateHandler.h>
 #include <Poco/Net/HTTPSStreamFactory.h>
 
+#include <cctype>
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
@@ -217,11 +218,21 @@ int main() {
         webdav::errorLog("Integration token exchange ENABLED for issuer '" + cfg.integration_issuer + "'");
     }
 
-    // Two-factor auth orchestration (PROPOSAL §4.6). Disabled unless MFA_ENABLED
-    // and the ldap_manager internal API URL + shared secret are configured.
+    // Two-factor auth orchestration (PROPOSAL §4.6). ON BY DEFAULT: only an
+    // explicit MFA_ENABLED=false/0/no/off turns it off. It used to be off unless
+    // set, and the production deploy never set it, so a user who had enrolled
+    // was still signed in on a password alone: the enrolment was stored but no
+    // login ever asked about it. With it on, the ldap_manager URL + shared secret
+    // are required (below), so a missing setting refuses to start rather than
+    // silently dropping the second factor.
     {
         std::string me = webdav::getEnvOrDefault("MFA_ENABLED", "");
-        cfg.mfa_enabled = (me == "true" || me == "1" || me == "yes" || me == "on");
+        for (auto& ch : me) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        cfg.mfa_enabled = !(me == "false" || me == "0" || me == "no" || me == "off");
+        if (!cfg.mfa_enabled) {
+            webdav::errorLog("WARNING: two-factor authentication is DISABLED (MFA_ENABLED=" + me +
+                             "): enrolled users sign in with a password alone");
+        }
     }
     cfg.ldap_manager_url = webdav::getEnvOrDefault("LDAP_MANAGER_URL", "");
     cfg.mfa_internal_secret = webdav::getEnvOrDefault("MFA_INTERNAL_SECRET", "");
@@ -229,8 +240,10 @@ int main() {
         webdav::getEnvOrDefault("SERVICE_CRED_INTERNAL_SECRET", cfg.mfa_internal_secret);
     cfg.mfa_challenge_ttl = std::stoi(webdav::getEnvOrDefault("MFA_CHALLENGE_TTL_SECONDS", "300"));
     if (cfg.mfa_enabled && (cfg.ldap_manager_url.empty() || cfg.mfa_internal_secret.empty())) {
-        webdav::errorLog("FATAL: MFA_ENABLED but LDAP_MANAGER_URL / MFA_INTERNAL_SECRET is unset "
-                         "— refusing to start with an unenforceable 2FA gate");
+        webdav::errorLog("FATAL: two-factor authentication is on (the default) but "
+                         "LDAP_MANAGER_URL / MFA_INTERNAL_SECRET is unset — refusing to start "
+                         "with an unenforceable 2FA gate. Set both, or set MFA_ENABLED=false "
+                         "to run without a second factor");
         return 1;
     }
 
