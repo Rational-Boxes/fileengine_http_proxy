@@ -113,5 +113,41 @@ inline bool satisfiesSecondFactor(const std::vector<std::string>& amr) {
     return false;
 }
 
+//: A sign-in that skipped the challenge on a remembered device
+//: (SPEC_remember_device.md). Deliberately NOT in satisfiesSecondFactor: the
+//: device was trusted for ONE tenant, so it stands in for the second factor in
+//: that tenant only (D10).
+inline constexpr const char* kRemembered = "rmb";
+
+inline bool has(const std::vector<std::string>& amr, const std::string& m) {
+    for (const auto& x : amr)
+        if (x == m) return true;
+    return false;
+}
+
+//: Whether a session's amr satisfies a second factor while acting in
+//: `activeTenant`. `sessionTenant` is the token's own tenant claim: the tenant
+//: the remembered device was trusted for.
+inline bool satisfiesSecondFactorIn(const std::vector<std::string>& amr,
+                                    const std::string& sessionTenant,
+                                    const std::string& activeTenant) {
+    if (satisfiesSecondFactor(amr)) return true;
+    return has(amr, kRemembered) && !sessionTenant.empty() && sessionTenant == activeTenant;
+}
+
+//: The amr a session minted for `toTenant` from one in `fromTenant` may keep. A
+//: remembered-device mark does not travel to another tenant, so refresh and the
+//: SSO hand-off cannot carry one tenant's trust into another.
+inline std::vector<std::string> carryOver(const std::vector<std::string>& amr,
+                                          const std::string& fromTenant,
+                                          const std::string& toTenant) {
+    if (fromTenant == toTenant) return amr;
+    std::vector<std::string> out;
+    for (const auto& m : amr)
+        if (m != kRemembered) out.push_back(m);
+    if (out.empty()) out.push_back("pwd");
+    return out;
+}
+
 }  // namespace session_amr
 }  // namespace fileengine

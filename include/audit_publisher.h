@@ -17,6 +17,8 @@
 #define HTTP_BRIDGE_AUDIT_PUBLISHER_H
 
 #include <mutex>
+
+#include <Poco/JSON/Object.h>
 #include <string>
 
 struct redisContext;  // forward-declared; hiredis is pulled in only by the .cpp
@@ -51,14 +53,17 @@ public:
 
     // Build + publish an auth envelope. `tenant` may be empty (then pass
     // scope="global"). Returns true iff durably accepted, or auditing is off.
+    // `detail` (optional) is recorded as the envelope's detail object.
     bool emitAuth(const std::string& action, const std::string& outcome,
                   const std::string& actor, const std::string& tenant,
-                  const std::string& source_addr, const std::string& scope = "tenant");
+                  const std::string& source_addr, const std::string& scope = "tenant",
+                  const Poco::JSON::Object::Ptr& detail = nullptr);
 
     // Serialize an auth envelope (event_id/ts filled). Exposed for testing.
     static std::string buildAuthEnvelope(const std::string& action, const std::string& outcome,
                                          const std::string& actor, const std::string& tenant,
-                                         const std::string& source_addr, const std::string& scope);
+                                         const std::string& source_addr, const std::string& scope,
+                                         const Poco::JSON::Object::Ptr& detail = nullptr);
 
     // True iff auditing is turned on (FILEENGINE_AUDIT_ENABLED).
     bool enabled() const { return opts_.enabled; }

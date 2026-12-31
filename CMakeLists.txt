@@ -117,6 +117,7 @@ add_executable(http_tests
     tests/test_replay_guard.cpp
     tests/test_integration_status.cpp
     tests/test_role_forward.cpp
+    tests/test_device_cookie.cpp
     src/utils.cpp
 )
 target_include_directories(http_tests PRIVATE include)
