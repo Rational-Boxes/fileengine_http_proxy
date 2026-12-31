@@ -361,9 +361,14 @@ grep -q 'restored_version' <<<"$out" && ok "POST restore version" || bad "restor
 # direction is a 204, because that would mean the bit had started riding along
 # with a role again.
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X POST "$BASE/v1/files/$F2/purge" -d '{"keep_count":1}')
-if grep -q '"system_admin"' <<<"$(curl -s "${A[@]}" "$BASE/v1/whoami")"; then
+who=$(curl -s "${A[@]}" "$BASE/v1/whoami")
+if grep -q '"system_admin"' <<<"$who"; then
     [ "$code" = "204" ] && ok "POST purge -> 204 (system_admin passes every check)" \
         || bad "purge" "got $code (system_admin should be able to cull)"
+elif grep -q '"erasure_admin"' <<<"$who"; then
+    # 2026-10-20 policy: membership of erasure_admins alone grants CULL/ERASE.
+    [ "$code" = "204" ] && ok "POST purge -> 204 (erasure_admin may cull)" \
+        || bad "purge" "got $code (an erasure_admin should be able to cull)"
 else
     [ "$code" = "403" ] && ok "POST purge -> 403 (CULL_VERSIONS is not conferred by any admin role)" \
         || bad "purge gate" "got $code (no admin role may cull versions by bypass)"
@@ -414,13 +419,23 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X POST "$BASE/v1/sync")
 ROLE="hbrole_$(date +%s)"
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X POST "$BASE/v1/roles" -d "{\"role\":\"$ROLE\"}")
 [ "$code" = "201" ] && ok "POST /v1/roles -> 201" || bad "create role" "got $code"
-grep -q "$ROLE" <<<"$(curl -s "${A[@]}" "$BASE/v1/roles")" && ok "GET /v1/roles lists new role" || bad "list roles"
-code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X PUT "$BASE/v1/roles/$ROLE/users/carol")
+# The role routes write the DIRECTORY (forwarded to ldap_manager) and read it
+# back, so every write is checked through a read. The member is the caller:
+# always a real member of this tenant, so the grant sends no access email.
+grep -q "\"$ROLE\"" <<<"$(curl -s "${A[@]}" "$BASE/v1/roles")" && ok "GET /v1/roles lists new role" || bad "list roles"
+code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X POST "$BASE/v1/roles" -d "{\"role\":\"$ROLE\"}")
+[ "${code:0:1}" = "4" ] && ok "POST an existing role -> $code (refused)" || bad "duplicate role must be refused" "got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X PUT "$BASE/v1/roles/$ROLE/users/$EXPECT_USER")
 [ "$code" = "204" ] && ok "PUT assign user to role -> 204" || bad "assign role" "got $code"
-grep -q 'carol' <<<"$(curl -s "${A[@]}" "$BASE/v1/roles/$ROLE/users")" && ok "GET /v1/roles/{role}/users" || bad "role users"
-grep -q "$ROLE" <<<"$(curl -s "${A[@]}" "$BASE/v1/users/carol/roles")" && ok "GET /v1/users/{user}/roles" || bad "user roles"
-code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X DELETE "$BASE/v1/roles/$ROLE/users/carol")
+grep -q "\"$EXPECT_USER\"" <<<"$(curl -s "${A[@]}" "$BASE/v1/roles/$ROLE/users")" && ok "GET /v1/roles/{role}/users" || bad "role users"
+grep -q "\"$ROLE\"" <<<"$(curl -s "${A[@]}" "$BASE/v1/users/$EXPECT_USER/roles")" && ok "GET /v1/users/{user}/roles" || bad "user roles"
+code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X DELETE "$BASE/v1/roles/$ROLE/users/$EXPECT_USER")
 [ "$code" = "204" ] && ok "DELETE remove user from role -> 204" || bad "remove role member" "got $code"
+grep -q "\"$EXPECT_USER\"" <<<"$(curl -s "${A[@]}" "$BASE/v1/roles/$ROLE/users")" \
+  && bad "removal must take effect" || ok "removed member is gone from the role"
+out=$(curl -s -w ' %{http_code}' "${A[@]}" -X POST "$BASE/v1/roles" -d '{"role":"bad/name"}')
+[ "${out##* }" = "400" ] && grep -q '"error":"role names' <<<"$out" \
+  && ok "invalid role name -> 400 with ldap_manager's reason" || bad "invalid role name" "$out"
 
 GD=$(curl -s "${A[@]}" -X POST "$BASE/v1/dirs/$ROOT" -d "{\"name\":\"acl_$(date +%s)\"}" | uidof)
 GF=$(curl -s "${A[@]}" -X POST "$BASE/v1/dirs/$GD/files" -d '{"name":"acl.txt"}' | uidof)
@@ -473,6 +488,8 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/principals")
 
 code=$(curl -s -o /dev/null -w '%{http_code}' "${A[@]}" -X DELETE "$BASE/v1/roles/$ROLE")
 [ "$code" = "204" ] && ok "DELETE /v1/roles/{role} -> 204" || bad "delete role" "got $code"
+grep -q "\"$ROLE\"" <<<"$(curl -s "${A[@]}" "$BASE/v1/roles")" \
+  && bad "deleted role must not be listed" || ok "deleted role is gone from GET /v1/roles"
 fe_cleanup "$GD" dirs
 
 # ---- hardening ----

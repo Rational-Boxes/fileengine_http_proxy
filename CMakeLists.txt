@@ -116,11 +116,13 @@ add_executable(http_tests
     tests/test_cors.cpp
     tests/test_replay_guard.cpp
     tests/test_integration_status.cpp
+    tests/test_role_forward.cpp
     src/utils.cpp
 )
 target_include_directories(http_tests PRIVATE include)
 target_link_libraries(http_tests
     Poco::Foundation
+    Poco::JSON
     Threads::Threads
     GTest::gtest
 )

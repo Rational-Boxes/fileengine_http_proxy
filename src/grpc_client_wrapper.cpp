@@ -256,42 +256,6 @@ fileengine_rpc::RevokePermissionResponse GRPCClientWrapper::revokePermission(con
         [&](grpc::ClientContext& c, fileengine_rpc::RevokePermissionResponse& r) { return stub_->RevokePermission(&c, request, &r); });
 }
 
-// Role management operations
-fileengine_rpc::CreateRoleResponse GRPCClientWrapper::createRole(const fileengine_rpc::CreateRoleRequest& request) {
-    return invoke<fileengine_rpc::CreateRoleResponse>("CreateRole",
-        [&](grpc::ClientContext& c, fileengine_rpc::CreateRoleResponse& r) { return stub_->CreateRole(&c, request, &r); });
-}
-
-fileengine_rpc::DeleteRoleResponse GRPCClientWrapper::deleteRole(const fileengine_rpc::DeleteRoleRequest& request) {
-    return invoke<fileengine_rpc::DeleteRoleResponse>("DeleteRole",
-        [&](grpc::ClientContext& c, fileengine_rpc::DeleteRoleResponse& r) { return stub_->DeleteRole(&c, request, &r); });
-}
-
-fileengine_rpc::AssignUserToRoleResponse GRPCClientWrapper::assignUserToRole(const fileengine_rpc::AssignUserToRoleRequest& request) {
-    return invoke<fileengine_rpc::AssignUserToRoleResponse>("AssignUserToRole",
-        [&](grpc::ClientContext& c, fileengine_rpc::AssignUserToRoleResponse& r) { return stub_->AssignUserToRole(&c, request, &r); });
-}
-
-fileengine_rpc::RemoveUserFromRoleResponse GRPCClientWrapper::removeUserFromRole(const fileengine_rpc::RemoveUserFromRoleRequest& request) {
-    return invoke<fileengine_rpc::RemoveUserFromRoleResponse>("RemoveUserFromRole",
-        [&](grpc::ClientContext& c, fileengine_rpc::RemoveUserFromRoleResponse& r) { return stub_->RemoveUserFromRole(&c, request, &r); });
-}
-
-fileengine_rpc::GetRolesForUserResponse GRPCClientWrapper::getRolesForUser(const fileengine_rpc::GetRolesForUserRequest& request) {
-    return invoke<fileengine_rpc::GetRolesForUserResponse>("GetRolesForUser",
-        [&](grpc::ClientContext& c, fileengine_rpc::GetRolesForUserResponse& r) { return stub_->GetRolesForUser(&c, request, &r); });
-}
-
-fileengine_rpc::GetUsersForRoleResponse GRPCClientWrapper::getUsersForRole(const fileengine_rpc::GetUsersForRoleRequest& request) {
-    return invoke<fileengine_rpc::GetUsersForRoleResponse>("GetUsersForRole",
-        [&](grpc::ClientContext& c, fileengine_rpc::GetUsersForRoleResponse& r) { return stub_->GetUsersForRole(&c, request, &r); });
-}
-
-fileengine_rpc::GetAllRolesResponse GRPCClientWrapper::getAllRoles(const fileengine_rpc::GetAllRolesRequest& request) {
-    return invoke<fileengine_rpc::GetAllRolesResponse>("GetAllRoles",
-        [&](grpc::ClientContext& c, fileengine_rpc::GetAllRolesResponse& r) { return stub_->GetAllRoles(&c, request, &r); });
-}
-
 fileengine_rpc::ListClaimsResponse GRPCClientWrapper::listClaims(const fileengine_rpc::ListClaimsRequest& request) {
     return invoke<fileengine_rpc::ListClaimsResponse>("ListClaims",
         [&](grpc::ClientContext& c, fileengine_rpc::ListClaimsResponse& r) { return stub_->ListClaims(&c, request, &r); });

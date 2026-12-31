@@ -94,7 +94,7 @@ cleanup() {
     if [ -n "$GRANT_LEAKED" ] && [ "${#SESSIONS[@]}" -gt 0 ]; then
         curl -s -o /dev/null -H "Authorization: Bearer ${SESSIONS[0]}" -X DELETE \
              "$BASE/v1/roles/erasure_admin/users/$(urlenc "$ME_UID")"
-        echo "  - removed the leaked erasure_admin grant (VERIFY: core user_roles)"
+        echo "  - removed the leaked erasure_admin grant (VERIFY: the directory group)"
     fi
     if ldapsearch -x -H "$LDAP_URI" -D "$LDAP_BIND_DN" -w "$LDAP_BIND_PW" \
            -b "$PLANT_DN" -s base dn >/dev/null 2>&1; then
