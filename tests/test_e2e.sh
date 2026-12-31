@@ -94,7 +94,9 @@ else
 fi
 # Negative case (M3): selecting a tenant the user is NOT a member of is refused,
 # never silently honored. A bogus tenant name is a guaranteed non-membership.
-code=$(curl -s -o /dev/null -w '%{http_code}' -u "$CRED" -H 'X-Tenant: no-such-tenant-zzz' "$BASE/v1/whoami")
+# It must be a VALID name ([a-z0-9_]): a malformed one is refused earlier, with
+# 400, by the tenant-name rule, and never reaches the membership check.
+code=$(curl -s -o /dev/null -w '%{http_code}' -u "$CRED" -H 'X-Tenant: no_such_tenant_zzz' "$BASE/v1/whoami")
 [ "$code" = "403" ] && ok "X-Tenant to a non-member tenant -> 403 (M3)" || bad "M3 X-Tenant enforcement" "got $code"
 
 # ---- token auth ----
