@@ -117,6 +117,10 @@ struct Config {
     // same fallback ldap_manager and webdav_bridge use, so ops manage one secret).
     std::string service_cred_internal_secret;
     int mfa_challenge_ttl = 300;             // mfa_pending token lifetime (s)
+    // Remember this device (ldap_manager SPEC_remember_device.md §4): the
+    // cookie's name and the path it is sent to. The name is deliberately neutral.
+    std::string mfa_remember_cookie = "__Secure-dv";
+    std::string mfa_remember_cookie_path = "/api/v1/auth/";
 
     // Durable audit emission (usage_logging_and_auditing §5). Shares the core's
     // Redis broker + stream; login_success/login_failure emit from this door.

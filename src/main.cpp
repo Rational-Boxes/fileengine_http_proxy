@@ -239,6 +239,9 @@ int main() {
     cfg.service_cred_internal_secret =
         webdav::getEnvOrDefault("SERVICE_CRED_INTERNAL_SECRET", cfg.mfa_internal_secret);
     cfg.mfa_challenge_ttl = std::stoi(webdav::getEnvOrDefault("MFA_CHALLENGE_TTL_SECONDS", "300"));
+    cfg.mfa_remember_cookie = webdav::getEnvOrDefault("MFA_REMEMBER_COOKIE", cfg.mfa_remember_cookie);
+    cfg.mfa_remember_cookie_path =
+        webdav::getEnvOrDefault("MFA_REMEMBER_COOKIE_PATH", cfg.mfa_remember_cookie_path);
     if (cfg.mfa_enabled && (cfg.ldap_manager_url.empty() || cfg.mfa_internal_secret.empty())) {
         webdav::errorLog("FATAL: two-factor authentication is on (the default) but "
                          "LDAP_MANAGER_URL / MFA_INTERNAL_SECRET is unset — refusing to start "

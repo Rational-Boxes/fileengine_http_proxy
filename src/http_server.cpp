@@ -20,6 +20,7 @@
 #include "jwt.h"
 #include "tenant_state_policy.h"
 #include "role_forward.h"
+#include "device_cookie.h"
 #include "tenant_role_policy.h"
 #include "token_roles.h"
 #include "http_client.h"
@@ -53,6 +54,7 @@
 #include <Poco/Dynamic/Var.h>
 #include <Poco/URI.h>
 #include <Poco/SHA2Engine.h>
+#include <Poco/String.h>
 
 #include <algorithm>
 #include <cctype>
@@ -518,6 +520,18 @@ private:
         // revoked session beyond token_ttl.
         if (segs.size() == 3 && segs[1] == "auth" && segs[2] == "refresh" && method == "POST")
             return refreshToken(req, resp, id);
+
+        // "Forget this device" (SPEC_remember_device §8): this browser's
+        // remembered-device rows for the caller, every tenant, and the cookie.
+        if (segs.size() == 4 && segs[1] == "auth" && segs[2] == "device" && segs[3] == "forget" &&
+            method == "POST") {
+            const int removed = forgetThisDevice(req, resp, id.user, id.tenant);
+            if (removed < 0)
+                return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
+                                R"({"error":"could not forget this device"})");
+            return sendJson(resp, HTTPResponse::HTTP_OK,
+                            "{\"removed\":" + std::to_string(removed) + "}");
+        }
 
         // Deep-link SSO hand-off (§5.5): the authenticated caller mints a one-time code
         // that the official SPA can redeem for a session (POST /v1/auth/sso/handoff).
@@ -2019,7 +2033,11 @@ private:
             // runs the challenge). Sessions that already cleared a second factor
             // satisfy any requiring tenant. Applies to the bearer (SPA) path only;
             // Basic-auth API/WebDAV is covered by its own (IP-binding) track.
-            if (cfg_.mfa_enabled && !sessionHas2fa(out.amr)
+            // A remembered-device sign-in counts only in the tenant it was made in
+            // (SPEC_remember_device D10).
+            if (cfg_.mfa_enabled
+                && !fileengine::session_amr::satisfiesSecondFactorIn(
+                       out.amr, claims->optValue<std::string>("tenant", std::string()), activeTenant)
                 && tenantRequires2fa(out.user, activeTenant)) {
                 sendJson(resp, HTTPResponse::HTTP_FORBIDDEN,
                          "{\"error\":\"2fa_required\",\"tenant\":\"" + activeTenant + "\"}");
@@ -2825,9 +2843,14 @@ private:
                             R"({"error":"not available to a service-credential session"})");
         }
         const long now = static_cast<long>(std::time(nullptr));
+        // Carry the session's 2FA strength across, except a remembered-device
+        // mark when the hand-off is for another tenant than the session's own.
+        const std::string homeTenant = id.bearer_claims
+            ? id.bearer_claims->optValue<std::string>("tenant", std::string()) : id.tenant;
         auto claims = buildHandoffClaims(cfg_.jwt_issuer, id.user, id.tenant,
                                          randomCodeVerifier(), now, cfg_.sso_handoff_ttl,
-                                         id.amr);   // carry the session's 2FA strength across
+                                         fileengine::session_amr::carryOver(id.amr, homeTenant,
+                                                                            id.tenant));
         std::string code = jwt::sign(claims, cfg_.jwt_secret);
         audit_->emitAuth("sso_handoff", "ok", id.user, id.tenant, ip);
         sendJson(resp, HTTPResponse::HTTP_OK,
@@ -2985,17 +3008,41 @@ private:
         return {{"X-Internal-Auth", cfg_.mfa_internal_secret}, {"X-Forwarded-For", ip}};
     }
 
-    // POST /internal/2fa/required. Returns true on a clean 200 and fills the outs;
+    // What ldap_manager's /internal/2fa/required said for (user, tenant).
+    struct MfaGate {
+        bool required = false;          // challenge at login (enrolled OR tenant mandates)
+        bool mustEnroll = false;
+        bool tenantRequires = false;    // the tenant's mandate alone (tenant-switch gate)
+        std::vector<std::string> methods;
+        bool rememberAllowed = false;   // the challenge may offer "Remember this device"
+        int rememberDays = 0;
+        bool deviceTrusted = false;     // a presented cookie is trusted for this tenant
+        std::string deviceId;           // that device (for the audit trail)
+        std::string deviceRejected;     // why a presented cookie was not ("" = none sent)
+    };
+
+    static std::string optString(const Poco::JSON::Object::Ptr& o, const std::string& key) {
+        if (!o->has(key) || o->isNull(key)) return "";
+        try { return o->getValue<std::string>(key); } catch (...) { return ""; }
+    }
+
+    static Poco::JSON::Array::Ptr toArray(const std::vector<std::string>& v) {
+        Poco::JSON::Array::Ptr a = new Poco::JSON::Array();
+        for (const auto& x : v) a->add(x);
+        return a;
+    }
+
+    // POST /internal/2fa/required. Returns true on a clean 200 and fills `gate`;
     // returns false on any transport/HTTP/parse failure (caller fails closed).
-    // `required` = challenge at login (enrolled OR tenant mandates); `tenantRequires`
-    // = the tenant's mandate alone (for the tenant-switch gate).
-    bool mfaRequired(const std::string& user, const std::string& tenant,
-                     bool& required, bool& mustEnroll, std::vector<std::string>& methods,
-                     bool& tenantRequires) {
+    // `deviceTokens` are this browser's remembered-device cookie values, passed
+    // through unread: only ldap_manager knows what they stand for.
+    bool mfaRequired(const std::string& user, const std::string& tenant, MfaGate& gate,
+                     const std::vector<std::string>& deviceTokens = {}) {
         HttpClient client(5);
         Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
         body->set("uid", user);
         body->set("tenant", tenant);
+        if (!deviceTokens.empty()) body->set("device_tokens", toArray(deviceTokens));
         std::ostringstream bs; body->stringify(bs);
         HttpResult r = client.postJson(cfg_.ldap_manager_url + "/internal/2fa/required",
                                        bs.str(), mfaHeaders(""));
@@ -3007,13 +3054,20 @@ private:
         try {
             Poco::JSON::Parser p;
             auto o = p.parse(r.body).extract<Poco::JSON::Object::Ptr>();
-            required = o->optValue<bool>("required", true);
-            mustEnroll = o->optValue<bool>("must_enroll", false);
-            tenantRequires = o->optValue<bool>("tenant_requires", required);
-            methods.clear();
+            gate.required = o->optValue<bool>("required", true);
+            gate.mustEnroll = o->optValue<bool>("must_enroll", false);
+            gate.tenantRequires = o->optValue<bool>("tenant_requires", gate.required);
+            gate.methods.clear();
             if (auto arr = o->getArray("methods"))
                 for (size_t i = 0; i < arr->size(); ++i)
-                    methods.push_back(arr->getElement<std::string>(i));
+                    gate.methods.push_back(arr->getElement<std::string>(i));
+            if (auto rem = o->getObject("remember")) {
+                gate.rememberAllowed = rem->optValue<bool>("allowed", false);
+                gate.rememberDays = rem->optValue<int>("days", 0);
+            }
+            gate.deviceTrusted = o->optValue<bool>("device_trusted", false);
+            gate.deviceId = optString(o, "device_id");
+            gate.deviceRejected = optString(o, "device_rejected");
         } catch (...) {
             return false;
         }
@@ -3098,11 +3152,6 @@ private:
         }
     }
 
-    // Which amr values count as a second factor: service_key_policy.h.
-    static bool sessionHas2fa(const std::vector<std::string>& amr) {
-        return fileengine::session_amr::satisfiesSecondFactor(amr);
-    }
-
     // Whether the tenant requires 2FA (per-tenant policy; user-independent), cached
     // briefly. Only consulted for password-only sessions, so most requests never
     // hit it. Fail-closed on an ldap_manager error (treat as required) — consistent
@@ -3115,13 +3164,12 @@ private:
             if (it != requiresCache_.end() && it->second.second > now)
                 return it->second.first;
         }
-        bool required = false, mustEnroll = false, tenantRequires = false;
-        std::vector<std::string> methods;
         // The switch gate enforces the tenant's MANDATE (not per-user enrollment),
         // so it reads tenant_requires — a password-only (un-enrolled) session
         // entering a mandating tenant must re-login + enroll.
-        const bool ok = mfaRequired(user, tenant, required, mustEnroll, methods, tenantRequires);
-        const bool requires = ok ? tenantRequires : true;  // fail-closed
+        MfaGate gate;
+        const bool ok = mfaRequired(user, tenant, gate);
+        const bool requires = ok ? gate.tenantRequires : true;  // fail-closed
         {
             std::lock_guard<std::mutex> lk(requiresMu_);
             requiresCache_[tenant] = {requires, now + 30};
@@ -3349,13 +3397,35 @@ private:
         // this identity needs a second factor. Fail-closed: an unreachable identity
         // service means we cannot confirm the user is exempt, so we issue no session.
         if (cfg_.mfa_enabled) {
-            bool required = false, mustEnroll = false, tenantRequires = false;
-            std::vector<std::string> methods;
-            if (!mfaRequired(id.user, id.tenant, required, mustEnroll, methods, tenantRequires)) {
+            MfaGate gate;
+            if (!mfaRequired(id.user, id.tenant, gate, deviceCookieValues(req))) {
                 return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
                                 R"({"error":"2FA service unavailable"})");
             }
-            if (required) {
+            // A browser remembered for THIS tenant skips the challenge; the
+            // password above was still checked (SPEC_remember_device §7.1).
+            if (gate.required && gate.deviceTrusted) {
+                Poco::JSON::Object::Ptr detail = new Poco::JSON::Object();
+                detail->set("device_id", gate.deviceId);
+                if (!audit_->emitAuth("mfa_device_trusted", "ok", id.user, id.tenant, ip,
+                                      "tenant", detail)) {
+                    return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
+                                    R"({"error":"audit log unavailable"})");
+                }
+                return sendNewSession(resp, id.user, id.tenant,
+                                      {"pwd", fileengine::session_amr::kRemembered}, ip);
+            }
+            if (gate.required) {
+                if (!gate.deviceRejected.empty()) {
+                    // Presented but not trusted here: say why in the audit trail,
+                    // never the value. The cookie is left alone: on a shared
+                    // browser it may still be trusted for another account or
+                    // tenant, and the next remember replaces it anyway.
+                    Poco::JSON::Object::Ptr detail = new Poco::JSON::Object();
+                    detail->set("reason", gate.deviceRejected);
+                    audit_->emitAuth("mfa_device_rejected", "denied", id.user, id.tenant, ip,
+                                     "tenant", detail);
+                }
                 std::string mtok = mintMfaPending(id.user, id.tenant, ip);
                 audit_->emitAuth("mfa_challenge", "ok", id.user, id.tenant, ip);
                 Poco::JSON::Object out;
@@ -3363,21 +3433,120 @@ private:
                 out.set("mfa_token", mtok);
                 out.set("token_type", "MfaPending");
                 out.set("expires_in", cfg_.mfa_challenge_ttl);
-                out.set("must_enroll", mustEnroll);
-                Poco::JSON::Array::Ptr marr = new Poco::JSON::Array();
-                for (const auto& m : methods) marr->add(m);
-                out.set("methods", marr);
+                out.set("must_enroll", gate.mustEnroll);
+                out.set("methods", toArray(gate.methods));
+                Poco::JSON::Object::Ptr remember = new Poco::JSON::Object();
+                remember->set("allowed", gate.rememberAllowed);
+                remember->set("days", gate.rememberDays);
+                out.set("remember", remember);
                 std::ostringstream os; out.stringify(os);
                 return sendJson(resp, HTTPResponse::HTTP_OK, os.str());
             }
         }
 
+        sendNewSession(resp, id.user, id.tenant, {"pwd"}, ip);
+    }
+
+    // Mint a session token, record its presence, and answer with it. `extra` is
+    // appended to the JSON object (each field led by a comma).
+    void sendNewSession(HTTPServerResponse& resp, const std::string& user,
+                        const std::string& tenant, const std::vector<std::string>& amr,
+                        const std::string& ip, const std::string& extra = "") {
         std::string jti;
-        std::string token = mintJwt(id.user, id.tenant, {"pwd"}, &jti);
-        recordSession(id.tenant, id.user, jti, ip);
+        std::string token = mintJwt(user, tenant, amr, &jti);
+        recordSession(tenant, user, jti, ip);
         sendJson(resp, HTTPResponse::HTTP_OK,
                  "{\"token\":\"" + token + "\",\"token_type\":\"Bearer\",\"expires_in\":" +
-                 std::to_string(cfg_.token_ttl) + "}");
+                 std::to_string(cfg_.token_ttl) + extra + "}");
+    }
+
+    // ---- Remember this device (ldap_manager SPEC_remember_device.md) --------
+    // The cookie is an opaque code ldap_manager mints and alone understands. The
+    // bridge reads it on the sign-in endpoints, passes it through, and sets or
+    // clears it; it never logs it and never puts it in a response body.
+
+    std::vector<std::string> deviceCookieValues(HTTPServerRequest& req) {
+        std::vector<std::string> headers;
+        for (auto it = req.find("Cookie"); it != req.end(); ++it) {
+            if (Poco::icompare(it->first, "Cookie") != 0) break;
+            headers.push_back(it->second);
+        }
+        return fileengine::device_cookie::values(headers, cfg_.mfa_remember_cookie);
+    }
+
+    void clearDeviceCookie(HTTPServerResponse& resp) {
+        resp.add("Set-Cookie", fileengine::device_cookie::clear(cfg_.mfa_remember_cookie,
+                                                                cfg_.mfa_remember_cookie_path));
+    }
+
+    // After a verified second factor: ask ldap_manager to remember this browser
+    // and set the cookie. Returns the JSON fragment to add to the session
+    // response, or "" when nothing was remembered (the tenant does not allow it,
+    // a recovery code was used, ldap_manager refused or is unreachable). Never
+    // fails the sign-in: the factor WAS verified.
+    std::string rememberDevice(HTTPServerRequest& req, HTTPServerResponse& resp,
+                               const std::string& user, const std::string& tenant,
+                               const std::string& method) {
+        if (method != "totp" && method != "email") return "";
+        HttpClient client(5);
+        Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
+        body->set("uid", user);
+        body->set("tenant", tenant);
+        body->set("method", method);
+        body->set("user_agent", req.get("User-Agent", "").substr(0, 1024));
+        const auto existing = deviceCookieValues(req);
+        if (!existing.empty()) body->set("device_tokens", toArray(existing));
+        std::ostringstream bs; body->stringify(bs);
+        HttpResult r = client.postJson(cfg_.ldap_manager_url + "/internal/2fa/device/remember",
+                                       bs.str(), mfaHeaders(clientIp(req)));
+        if (!r.ok || r.status != 200) {
+            webdav::warnLog("rememberDevice: not remembered (status " + std::to_string(r.status) +
+                            ")");
+            return "";
+        }
+        try {
+            Poco::JSON::Parser p;
+            auto o = p.parse(r.body).extract<Poco::JSON::Object::Ptr>();
+            const std::string token = optString(o, "token");
+            const std::string until = optString(o, "expires_at");
+            const long maxAge = o->optValue<long>("max_age", 0);
+            if (!fileengine::device_cookie::plausibleValue(token) || maxAge <= 0) return "";
+            resp.add("Set-Cookie", fileengine::device_cookie::set(cfg_.mfa_remember_cookie, token,
+                                                                  cfg_.mfa_remember_cookie_path,
+                                                                  maxAge));
+            return ",\"device_remembered_until\":\"" + jsonEscape(until) + "\"";
+        } catch (...) {
+            return "";
+        }
+    }
+
+    // "Forget this device": this browser's rows for `user`, every tenant, and the
+    // cookie. Returns how many rows went, or -1 when ldap_manager could not say.
+    // The cookie is cleared either way.
+    int forgetThisDevice(HTTPServerRequest& req, HTTPServerResponse& resp,
+                         const std::string& user, const std::string& tenant) {
+        const auto values = deviceCookieValues(req);
+        clearDeviceCookie(resp);
+        if (values.empty()) return 0;
+        HttpClient client(5);
+        Poco::JSON::Object::Ptr body = new Poco::JSON::Object();
+        body->set("uid", user);
+        body->set("tenant", tenant);
+        body->set("device_tokens", toArray(values));
+        std::ostringstream bs; body->stringify(bs);
+        HttpResult r = client.postJson(cfg_.ldap_manager_url + "/internal/2fa/device/forget",
+                                       bs.str(), mfaHeaders(clientIp(req)));
+        if (!r.ok || r.status != 200) {
+            webdav::warnLog("forgetThisDevice: ldap_manager failed (status " +
+                            std::to_string(r.status) + ")");
+            return -1;
+        }
+        try {
+            Poco::JSON::Parser p;
+            return p.parse(r.body).extract<Poco::JSON::Object::Ptr>()->optValue<int>("removed", 0);
+        } catch (...) {
+            return -1;
+        }
     }
 
     // ---- generated key:secret credentials (scope "api") -----------------------
@@ -3571,6 +3740,9 @@ private:
         std::string vmethod = jsonField(body, "method");
         if (vmethod.empty()) vmethod = "totp";
         const std::string code = jsonField(body, "code");
+        // Remember this device (SPEC_remember_device §7.2): honoured only after a
+        // verified totp/email factor, and only where the tenant allows it.
+        const bool remember = jsonField(body, "remember_device") == "true";
 
         // Validate the pending token: signature + exp, the mfa_pending marker, and
         // the IP binding (a stolen challenge token can't be completed elsewhere).
@@ -3623,12 +3795,9 @@ private:
                 return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
                                 R"({"error":"audit log unavailable"})");
             }
-            std::string jti;
-            std::string token = mintJwt(user, tenant, {"pwd", "totp"}, &jti);
-            recordSession(tenant, user, jti, ip);
-            return sendJson(resp, HTTPResponse::HTTP_OK,
-                     "{\"token\":\"" + token + "\",\"token_type\":\"Bearer\",\"expires_in\":" +
-                     std::to_string(cfg_.token_ttl) + ",\"recovery_codes\":" + recoveryJson + "}");
+            std::string extra = ",\"recovery_codes\":" + recoveryJson;
+            if (remember) extra += rememberDevice(req, resp, user, tenant, "totp");
+            return sendNewSession(resp, user, tenant, {"pwd", "totp"}, ip, extra);
         }
 
         // action == verify
@@ -3641,12 +3810,8 @@ private:
             return sendJson(resp, HTTPResponse::HTTP_SERVICE_UNAVAILABLE,
                             R"({"error":"audit log unavailable"})");
         }
-        std::string jti;
-        std::string token = mintJwt(user, tenant, {"pwd", vmethod}, &jti);
-        recordSession(tenant, user, jti, ip);
-        sendJson(resp, HTTPResponse::HTTP_OK,
-                 "{\"token\":\"" + token + "\",\"token_type\":\"Bearer\",\"expires_in\":" +
-                 std::to_string(cfg_.token_ttl) + "}");
+        sendNewSession(resp, user, tenant, {"pwd", vmethod}, ip,
+                       remember ? rememberDevice(req, resp, user, tenant, vmethod) : "");
     }
 
     // Periodic re-mint: reaching here means the caller's current JWT already
@@ -3697,7 +3862,12 @@ private:
         // token reflects current group/role membership, not the old claims. The
         // amr is carried over so a 2FA-completed session doesn't silently downgrade
         // to password-only on refresh (defaults to ["pwd"] for legacy tokens).
+        // A remembered-device mark survives only while the tenant stays the
+        // token's own (SPEC_remember_device D10).
         std::vector<std::string> amr = id.amr.empty() ? std::vector<std::string>{"pwd"} : id.amr;
+        if (id.bearer_claims)
+            amr = fileengine::session_amr::carryOver(
+                amr, id.bearer_claims->optValue<std::string>("tenant", std::string()), activeTenant);
         std::string jti;
         std::string token = mintJwt(id.user, activeTenant, amr, &jti);
         // Re-score the session under the new jti; the previous jti ages out at its
@@ -3738,6 +3908,14 @@ private:
                 revoked = denylist_->revoke(jti, static_cast<int>(exp - now));
                 audit_->emitAuth("logout", revoked ? "ok" : "error", sub, tenant, ip);
                 dropSession(tenant, sub, jti, ip);
+                // "Sign out and forget this device" (?forget_device=1). An ordinary
+                // sign-out keeps the device remembered, by design.
+                for (const auto& kv : Poco::URI(req.getURI()).getQueryParameters()) {
+                    if (kv.first == "forget_device" && (kv.second == "1" || kv.second == "true")) {
+                        forgetThisDevice(req, resp, sub, tenant);
+                        break;
+                    }
+                }
                 if (!revoked) {
                     webdav::errorLog("logout: could not record the revocation for jti " + jti +
                                      " — the token remains valid until it expires");

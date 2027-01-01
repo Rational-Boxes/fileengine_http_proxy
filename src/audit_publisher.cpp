@@ -41,7 +41,8 @@ AuditPublisher::~AuditPublisher() {
 
 std::string AuditPublisher::buildAuthEnvelope(const std::string& action, const std::string& outcome,
                                               const std::string& actor, const std::string& tenant,
-                                              const std::string& source_addr, const std::string& scope) {
+                                              const std::string& source_addr, const std::string& scope,
+                                              const Poco::JSON::Object::Ptr& detail) {
     Poco::JSON::Object obj;
     // event_id MUST be a UUID — the consumer validates it (a non-UUID is dropped
     // as poison). ts is emit-time epoch seconds (the contract accepts epoch).
@@ -55,6 +56,7 @@ std::string AuditPublisher::buildAuthEnvelope(const std::string& action, const s
     obj.set("actor", actor);
     obj.set("source_iface", "rest");
     if (!source_addr.empty()) obj.set("source_addr", source_addr);
+    if (detail) obj.set("detail", detail);
 
     std::ostringstream ss;
     obj.stringify(ss);
@@ -63,9 +65,10 @@ std::string AuditPublisher::buildAuthEnvelope(const std::string& action, const s
 
 bool AuditPublisher::emitAuth(const std::string& action, const std::string& outcome,
                               const std::string& actor, const std::string& tenant,
-                              const std::string& source_addr, const std::string& scope) {
+                              const std::string& source_addr, const std::string& scope,
+                              const Poco::JSON::Object::Ptr& detail) {
     if (!opts_.enabled) return true;  // auditing off -> never blocks the operation
-    return publish(buildAuthEnvelope(action, outcome, actor, tenant, source_addr, scope));
+    return publish(buildAuthEnvelope(action, outcome, actor, tenant, source_addr, scope, detail));
 }
 
 #ifdef HTTPBRIDGE_HAS_HIREDIS
