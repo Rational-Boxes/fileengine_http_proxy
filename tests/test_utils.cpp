@@ -447,6 +447,33 @@ TEST(StreamingUploadPath, NotAPrefixMatch) {
     EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/v1/files/content"));
 }
 
+TEST(StreamingUploadPath, ChunkedUploadPartsStream) {
+    // PROPOSAL_chunked_uploads.md §5: a part is streamed to the core, never
+    // buffered, so it goes under the streaming cap (and its own exact length).
+    EXPECT_TRUE(webdav::isStreamingUploadPath("PUT", "/v1/uploads/2b1c8f1e-0000-4000-8000-000000000000/parts/0"));
+    EXPECT_TRUE(webdav::isStreamingUploadPath("PUT", "/v1/uploads/abc/parts/17"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("POST", "/v1/uploads/abc/parts/1"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/v1/uploads/abc/parts/"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/v1/uploads/abc/parts/x1"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/v1/uploads/abc/parts/1/extra"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/v1/uploads//parts/1"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/v1/uploads/abc"));
+    EXPECT_FALSE(webdav::isStreamingUploadPath("POST", "/v1/uploads")) << "create is a JSON route";
+}
+
+TEST(UploadPartPath, Parses) {
+    std::string id;
+    long n = -1;
+    EXPECT_TRUE(webdav::parseUploadPartPath("/v1/uploads/abc-1/parts/42", id, n));
+    EXPECT_EQ(id, "abc-1");
+    EXPECT_EQ(n, 42);
+    EXPECT_FALSE(webdav::parseUploadPartPath("/v1/uploads/abc/parts/-1", id, n));
+    EXPECT_FALSE(webdav::parseUploadPartPath("/v1/uploads/abc/parts/99999999999999999999", id, n))
+        << "an index that overflows is refused, not wrapped";
+    EXPECT_FALSE(webdav::parseUploadPartPath("/v1/uploads/abc/parts/+1", id, n));
+    EXPECT_FALSE(webdav::parseUploadPartPath("/v1/uploads/abc/parts/01x", id, n));
+}
+
 TEST(StreamingUploadPath, RejectsDegenerateInput) {
     EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", ""));
     EXPECT_FALSE(webdav::isStreamingUploadPath("PUT", "/content"));

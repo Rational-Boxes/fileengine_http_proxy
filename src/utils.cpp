@@ -429,8 +429,29 @@ int httpStatusForCoreError(const std::string& err) {
     return 500;
 }
 
+bool parseUploadPartPath(const std::string& path, std::string& id, long& n) {
+    static const std::string kPrefix = "/v1/uploads/";
+    static const std::string kMid = "/parts/";
+    if (path.compare(0, kPrefix.size(), kPrefix) != 0) return false;
+    const size_t mid = path.find(kMid, kPrefix.size());
+    if (mid == std::string::npos) return false;
+    const std::string i = path.substr(kPrefix.size(), mid - kPrefix.size());
+    const std::string num = path.substr(mid + kMid.size());
+    if (i.empty() || i.find('/') != std::string::npos) return false;
+    if (num.empty() || num.size() > 9) return false;   // 9 digits: no overflow, far past any real part count
+    for (char c : num) if (c < '0' || c > '9') return false;
+    id = i;
+    n = std::stol(num);
+    return true;
+}
+
 bool isStreamingUploadPath(const std::string& method, const std::string& path) {
     if (method != "PUT") return false;
+    {
+        std::string id;
+        long n = 0;
+        if (parseUploadPartPath(path, id, n)) return true;
+    }
     // /v1/files/{uid}/content — exactly. Not a prefix match: /v1/files/{uid}/
     // content/anything-else is a different route and must not inherit the
     // upload allowance.
