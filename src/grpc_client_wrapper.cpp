@@ -324,7 +324,8 @@ GRPCClientWrapper::DownloadResult GRPCClientWrapper::streamFileDownload(
 fileengine_rpc::PutFileResponse GRPCClientWrapper::streamFileUpload(
     const std::string& uid,
     const fileengine_rpc::AuthenticationContext& auth,
-    const std::function<bool(std::string&)>& nextChunk) {
+    const std::function<bool(std::string&)>& nextChunk,
+    const std::function<bool()>& cancelled) {
     grpc::ClientContext ctx;
     attach_service_token(ctx);
     fileengine_rpc::PutFileResponse response;
@@ -343,6 +344,15 @@ fileengine_rpc::PutFileResponse GRPCClientWrapper::streamFileUpload(
         req.set_data(chunk);
         if (!writer->Write(req)) break;
     }
+    if (cancelled && cancelled()) {
+        // The body failed: never half-close, which the core reads as "that was
+        // all of it". Cancel, so the core throws away what it has.
+        ctx.TryCancel();
+        writer->Finish();
+        response.set_success(false);
+        response.set_error("upload body incomplete; cancelled");
+        return response;
+    }
     if (first) {  // empty body: still send uid+auth so the server has the target
         fileengine_rpc::PutFileRequest req;
         req.set_uid(uid);
@@ -353,6 +363,68 @@ fileengine_rpc::PutFileResponse GRPCClientWrapper::streamFileUpload(
     grpc::Status status = writer->Finish();
     if (!status.ok()) {
         response.set_success(false);
+        response.set_error(status.error_message());
+    }
+    return response;
+}
+
+fileengine_rpc::UploadSessionResponse GRPCClientWrapper::createUpload(const fileengine_rpc::CreateUploadRequest& request) {
+    return invoke<fileengine_rpc::UploadSessionResponse>("CreateUpload",
+        [&](grpc::ClientContext& c, fileengine_rpc::UploadSessionResponse& r) { return stub_->CreateUpload(&c, request, &r); });
+}
+
+fileengine_rpc::UploadSessionResponse GRPCClientWrapper::getUpload(const fileengine_rpc::GetUploadRequest& request) {
+    return invoke<fileengine_rpc::UploadSessionResponse>("GetUpload",
+        [&](grpc::ClientContext& c, fileengine_rpc::UploadSessionResponse& r) { return stub_->GetUpload(&c, request, &r); });
+}
+
+fileengine_rpc::CompleteUploadResponse GRPCClientWrapper::completeUpload(const fileengine_rpc::CompleteUploadRequest& request) {
+    return invoke<fileengine_rpc::CompleteUploadResponse>("CompleteUpload",
+        [&](grpc::ClientContext& c, fileengine_rpc::CompleteUploadResponse& r) { return stub_->CompleteUpload(&c, request, &r); });
+}
+
+fileengine_rpc::AbortUploadResponse GRPCClientWrapper::abortUpload(const fileengine_rpc::AbortUploadRequest& request) {
+    return invoke<fileengine_rpc::AbortUploadResponse>("AbortUpload",
+        [&](grpc::ClientContext& c, fileengine_rpc::AbortUploadResponse& r) { return stub_->AbortUpload(&c, request, &r); });
+}
+
+fileengine_rpc::UploadPartResponse GRPCClientWrapper::uploadPart(
+    const fileengine_rpc::AuthenticationContext& auth, const std::string& upload_id, int32_t part_number,
+    const std::string& sha256, const std::function<bool(std::string&)>& nextChunk,
+    const std::function<bool()>& cancelled) {
+    grpc::ClientContext ctx;
+    attach_service_token(ctx);
+    fileengine_rpc::UploadPartResponse response;
+    auto writer = stub_->UploadPart(&ctx, &response);
+    // The identity message goes first and alone, so an empty part (the one
+    // part of an empty file) still names its session.
+    fileengine_rpc::UploadPartRequest head;
+    *head.mutable_auth() = auth;
+    head.set_upload_id(upload_id);
+    head.set_part_number(part_number);
+    head.set_sha256(sha256);
+    bool ok = writer->Write(head);
+    std::string chunk;
+    while (ok) {
+        chunk.clear();
+        if (!nextChunk(chunk)) break;
+        fileengine_rpc::UploadPartRequest req;
+        req.set_data(chunk);
+        ok = writer->Write(req);
+    }
+    if (cancelled && cancelled()) {
+        ctx.TryCancel();
+        writer->Finish();
+        response.set_success(false);
+        response.set_code(fileengine_rpc::UPLOAD_BAD_REQUEST);
+        response.set_error("part body incomplete; cancelled");
+        return response;
+    }
+    writer->WritesDone();
+    grpc::Status status = writer->Finish();
+    if (!status.ok()) {
+        response.set_success(false);
+        response.set_code(fileengine_rpc::UPLOAD_UNAVAILABLE);
         response.set_error(status.error_message());
     }
     return response;

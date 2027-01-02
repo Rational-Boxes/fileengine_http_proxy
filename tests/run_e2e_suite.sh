@@ -56,6 +56,7 @@ SUITE=(
     test_e2e_archive.sh
     test_e2e_archive_acl.sh
     test_e2e_stale_size.sh
+    test_e2e_chunked_upload.sh
 )
 
 PASSED=0; SKIPPED=0; FAILED=()

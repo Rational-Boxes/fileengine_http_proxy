@@ -35,6 +35,10 @@
 #include "ticket_claims.h"
 #include "service_key_policy.h"
 #include "range_response.h"
+#include "upload_body.h"
+#include <Poco/DateTimeFormatter.h>
+#include <Poco/DateTimeFormat.h>
+#include <Poco/Timestamp.h>
 #include "archive_selection.h"
 #include "zip_stream.h"
 
@@ -161,9 +165,30 @@ void sendStatus(HTTPServerResponse& resp, HTTPResponse::HTTPStatus status) {
     resp.send();
 }
 
+// The buffered-body cap for the request being handled on this thread (Poco
+// runs one request per thread, start to finish). handleRequest sets it.
+thread_local long t_body_cap = 0;
+
+// Thrown by readBody when a body outgrows the cap; handleRequest answers 413.
+struct BodyTooLarge : std::runtime_error {
+    BodyTooLarge() : std::runtime_error("request body too large") {}
+};
+
+// Every buffered route reads its body through here, whole, into memory — so it
+// COUNTS as it reads. The up-front check in handleRequest sees only a declared
+// Content-Length; a `Transfer-Encoding: chunked` body declares none and used to
+// be copied without limit (PROPOSAL_chunked_uploads.md §8.1).
 std::string readBody(HTTPServerRequest& req) {
     std::string s;
-    Poco::StreamCopier::copyToString(req.stream(), s);
+    std::istream& in = req.stream();
+    char buf[16384];
+    while (in) {
+        in.read(buf, sizeof buf);
+        const std::streamsize n = in.gcount();
+        if (n <= 0) break;
+        s.append(buf, static_cast<size_t>(n));
+        if (t_body_cap > 0 && static_cast<long>(s.size()) > t_body_cap) throw BodyTooLarge();
+    }
     return s;
 }
 
@@ -317,10 +342,18 @@ public:
             return accessLog(method, path, resp, start);
         }
 
-        if (path == "/healthz") healthz(resp);
-        else if (path == "/readyz") readyz(resp);
-        else if (path.rfind("/v1/", 0) == 0) handleV1(req, resp, path);
-        else sendJson(resp, HTTPResponse::HTTP_NOT_FOUND, R"({"error":"not found"})");
+        t_body_cap = cfg_.max_body_bytes;
+        try {
+            if (path == "/healthz") healthz(resp);
+            else if (path == "/readyz") readyz(resp);
+            else if (path.rfind("/v1/", 0) == 0) handleV1(req, resp, path);
+            else sendJson(resp, HTTPResponse::HTTP_NOT_FOUND, R"({"error":"not found"})");
+        } catch (const BodyTooLarge&) {
+            // Nothing has been sent yet: readBody runs before any response.
+            if (!resp.sent()) {
+                sendJson(resp, HTTPResponse::HTTP_REQUEST_ENTITY_TOO_LARGE, R"({"error":"request body too large"})");
+            }
+        }
 
         accessLog(method, path, resp, start);
     }
@@ -568,6 +601,19 @@ private:
         }
         if (res0 == "principals" && segs.size() == 2 && method == "GET") {
             return searchPrincipals(req, resp, id);
+        }
+        if (res0 == "capabilities" && segs.size() == 2 && method == "GET") return capabilities(resp);
+        if (res0 == "uploads") {
+            if (segs.size() == 2 && method == "POST") return createUpload(req, resp, id);
+            if (segs.size() == 3 && method == "GET") return getUpload(resp, id, segs[2]);
+            if (segs.size() == 3 && method == "DELETE") return abortUpload(resp, id, segs[2]);
+            if (segs.size() == 4 && segs[3] == "complete" && method == "POST") return completeUpload(req, resp, id, segs[2]);
+            std::string upload_id;
+            long part = -1;
+            if (method == "PUT" && webdav::parseUploadPartPath(path, upload_id, part)) {
+                return putUploadPart(req, resp, id, upload_id, part);
+            }
+            return sendJson(resp, HTTPResponse::HTTP_NOT_FOUND, R"({"error":"not found"})");
         }
 
         if (segs.size() >= 3) {
@@ -831,17 +877,283 @@ private:
     void putContent(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id, const std::string& uid) {
         fileengine_rpc::AuthenticationContext auth;
         fillAuth(&auth, id);
-        std::istream& body = req.stream();
-        std::vector<char> buf(256 * 1024);
-        auto r = grpc_->streamFileUpload(uid, auth, [&](std::string& out) -> bool {
-            body.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-            std::streamsize n = body.gcount();
-            if (n <= 0) return false;
-            out.assign(buf.data(), static_cast<size_t>(n));
-            return true;
-        });
+        // Counted on EVERY body, declared or chunked (§8.1), and a body that
+        // stops short is cancelled rather than committed (upload_body.h).
+        webdav::upload_body::Counter counter(cfg_.max_upload_bytes, declaredLength(req));
+        StreamedBody body(req, counter);
+        auto r = grpc_->streamFileUpload(uid, auth, body.reader(), body.failed());
+        if (body.verdict() != webdav::upload_body::Verdict::Done) return sendBodyVerdict(resp, body.verdict());
         if (r.success()) sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
         else mapError(resp, r.error());
+    }
+
+    static int64_t declaredLength(HTTPServerRequest& req) {
+        const std::streamsize clen = req.getContentLength();
+        return clen == Poco::Net::HTTPMessage::UNKNOWN_CONTENT_LENGTH ? -1 : static_cast<int64_t>(clen);
+    }
+
+    // A request body read in 256 KiB pieces and handed onward, under a Counter.
+    // reader() is the nextChunk for the gRPC stream; failed() is its
+    // `cancelled` — true when the body broke, ran over, or stopped short.
+    class StreamedBody {
+    public:
+        StreamedBody(HTTPServerRequest& req, webdav::upload_body::Counter& c) : in_(req.stream()), c_(c) {
+            v_ = c_.precheck();
+            if (v_ == webdav::upload_body::Verdict::More) v_ = webdav::upload_body::Verdict::Done;
+            else failed_ = true;
+        }
+        std::function<bool(std::string&)> reader() {
+            return [this](std::string& out) -> bool {
+                if (failed_) return false;
+                try {
+                    in_.read(buf_.data(), static_cast<std::streamsize>(buf_.size()));
+                } catch (...) {
+                    return fail(webdav::upload_body::Verdict::Short);   // the connection broke
+                }
+                const std::streamsize n = in_.gcount();
+                if (n <= 0) return false;
+                const auto v = c_.add(n);
+                if (v != webdav::upload_body::Verdict::More) return fail(v);
+                out.assign(buf_.data(), static_cast<size_t>(n));
+                return true;
+            };
+        }
+        std::function<bool()> failed() {
+            return [this]() -> bool {
+                if (!failed_) {
+                    const auto v = c_.end();
+                    if (v != webdav::upload_body::Verdict::Done) fail(v);
+                }
+                return failed_;
+            };
+        }
+        webdav::upload_body::Verdict verdict() const { return v_; }
+    private:
+        bool fail(webdav::upload_body::Verdict v) { failed_ = true; v_ = v; return false; }
+        std::istream& in_;
+        webdav::upload_body::Counter& c_;
+        std::vector<char> buf_ = std::vector<char>(256 * 1024);
+        bool failed_ = false;
+        webdav::upload_body::Verdict v_ = webdav::upload_body::Verdict::Done;
+    };
+
+    void sendBodyVerdict(HTTPServerResponse& resp, webdav::upload_body::Verdict v) {
+        using webdav::upload_body::Verdict;
+        if (resp.sent()) return;
+        if (v == Verdict::TooLarge) {
+            return sendJson(resp, HTTPResponse::HTTP_REQUEST_ENTITY_TOO_LARGE, R"({"error":"request body too large"})");
+        }
+        if (v == Verdict::Mismatch) {
+            return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST,
+                            R"({"error":"Content-Length is not this part's length"})");
+        }
+        sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST,
+                 v == Verdict::Long ? R"({"error":"request body is longer than declared"})"
+                                    : R"({"error":"request body ended early; nothing was stored"})");
+    }
+
+    // -----------------------------------------------------------------------
+    // Chunked, resumable uploads (PROPOSAL_chunked_uploads.md §3)
+    // -----------------------------------------------------------------------
+
+    static HTTPResponse::HTTPStatus uploadStatus(fileengine_rpc::UploadErrorCode c) {
+        switch (c) {
+            case fileengine_rpc::UPLOAD_NOT_FOUND: return HTTPResponse::HTTP_NOT_FOUND;
+            case fileengine_rpc::UPLOAD_BAD_REQUEST: return HTTPResponse::HTTP_BAD_REQUEST;
+            case fileengine_rpc::UPLOAD_PERMISSION_DENIED: return HTTPResponse::HTTP_FORBIDDEN;
+            case fileengine_rpc::UPLOAD_TOO_LARGE: return HTTPResponse::HTTP_REQUEST_ENTITY_TOO_LARGE;
+            case fileengine_rpc::UPLOAD_INFLIGHT_EXCEEDED:
+            case fileengine_rpc::UPLOAD_TOO_MANY_SESSIONS: return HTTPResponse::HTTP_TOO_MANY_REQUESTS;
+            case fileengine_rpc::UPLOAD_INSUFFICIENT_STORAGE: return HTTPResponse::HTTP_INSUFFICIENT_STORAGE;
+            case fileengine_rpc::UPLOAD_CONFLICT:
+            case fileengine_rpc::UPLOAD_HEAD_MOVED:
+            case fileengine_rpc::UPLOAD_NAME_CLASH: return HTTPResponse::HTTP_CONFLICT;
+            case fileengine_rpc::UPLOAD_UNAVAILABLE: return HTTPResponse::HTTP_SERVICE_UNAVAILABLE;
+            default: return HTTPResponse::HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+
+    static const char* uploadCodeName(fileengine_rpc::UploadErrorCode c) {
+        switch (c) {
+            case fileengine_rpc::UPLOAD_NOT_FOUND: return "not_found";
+            case fileengine_rpc::UPLOAD_BAD_REQUEST: return "bad_request";
+            case fileengine_rpc::UPLOAD_PERMISSION_DENIED: return "permission_denied";
+            case fileengine_rpc::UPLOAD_TOO_LARGE: return "too_large";
+            case fileengine_rpc::UPLOAD_INFLIGHT_EXCEEDED: return "inflight_exceeded";
+            case fileengine_rpc::UPLOAD_TOO_MANY_SESSIONS: return "too_many_sessions";
+            case fileengine_rpc::UPLOAD_INSUFFICIENT_STORAGE: return "insufficient_storage";
+            case fileengine_rpc::UPLOAD_CONFLICT: return "conflict";
+            case fileengine_rpc::UPLOAD_HEAD_MOVED: return "head_moved";
+            case fileengine_rpc::UPLOAD_NAME_CLASH: return "name_clash";
+            case fileengine_rpc::UPLOAD_UNAVAILABLE: return "unavailable";
+            default: return "internal";
+        }
+    }
+
+    template <typename Resp>
+    void sendUploadError(HTTPServerResponse& resp, const Resp& r) {
+        Poco::JSON::Object o;
+        o.set("code", uploadCodeName(r.code()));
+        if (r.code() == fileengine_rpc::UPLOAD_NAME_CLASH) {
+            // The core reports the existing file's uid; the client offers to
+            // replace it. The name itself is not echoed.
+            o.set("error", "a file with that name already exists");
+            o.set("uid", r.error());
+        } else {
+            o.set("error", r.error());
+        }
+        std::ostringstream os;
+        o.stringify(os);
+        sendJson(resp, uploadStatus(r.code()), os.str());
+    }
+
+    static Poco::JSON::Object sessionJson(const fileengine_rpc::UploadSessionResponse& r) {
+        Poco::JSON::Object o;
+        o.set("upload_id", r.upload_id());
+        o.set("file_uid", r.file_uid());
+        o.set("creates_file", r.creates_file());
+        o.set("size", static_cast<Poco::Int64>(r.size()));
+        o.set("part_size", static_cast<Poco::Int64>(r.part_size()));
+        o.set("parts", r.part_count());
+        o.set("block_size", r.block_size());
+        o.set("expires_at", Poco::DateTimeFormatter::format(Poco::Timestamp::fromEpochTime(r.expires_at()),
+                                                            Poco::DateTimeFormat::ISO8601_FORMAT));
+        o.set("state", r.state());
+        o.set("bytes_received", static_cast<Poco::Int64>(r.bytes_received()));
+        o.set("version", r.version());
+        return o;
+    }
+
+    void createUpload(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id) {
+        Poco::JSON::Object::Ptr b;
+        try {
+            Poco::JSON::Parser p;
+            b = p.parse(readBody(req)).extract<Poco::JSON::Object::Ptr>();
+        } catch (const BodyTooLarge&) {
+            throw;
+        } catch (...) {
+            return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"body must be a JSON object"})");
+        }
+        if (!b || !b->has("size")) return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"missing 'size'"})");
+        fileengine_rpc::CreateUploadRequest rq;
+        fillAuth(rq.mutable_auth(), id);
+        try {
+            const Poco::Int64 size = b->getValue<Poco::Int64>("size");
+            if (size < 0) return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"'size' must not be negative"})");
+            rq.set_size(size);
+            if (b->has("file")) rq.set_file_uid(b->getValue<std::string>("file"));
+            if (b->has("parent")) {
+                const std::string parent = b->getValue<std::string>("parent");
+                rq.set_parent_uid(parent == "root" ? "" : parent);
+            }
+            if (b->has("name")) rq.set_name(b->getValue<std::string>("name"));
+            if (b->has("sha256")) rq.set_sha256(b->getValue<std::string>("sha256"));
+            if (b->has("if_match")) rq.set_if_match(b->getValue<std::string>("if_match"));
+            if (b->has("part_size")) rq.set_part_size(b->getValue<Poco::Int64>("part_size"));
+            if (b->has("replace")) rq.set_no_replace(!b->getValue<bool>("replace"));
+        } catch (...) {
+            return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"a field has the wrong type"})");
+        }
+        auto r = grpc_->createUpload(rq);
+        if (!r.success()) return sendUploadError(resp, r);
+        auto o = sessionJson(r);
+        std::ostringstream os;
+        o.stringify(os);
+        sendJson(resp, HTTPResponse::HTTP_CREATED, os.str());
+    }
+
+    void getUpload(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& upload_id) {
+        fileengine_rpc::GetUploadRequest rq;
+        fillAuth(rq.mutable_auth(), id);
+        rq.set_upload_id(upload_id);
+        auto r = grpc_->getUpload(rq);
+        if (!r.success()) return sendUploadError(resp, r);
+        auto o = sessionJson(r);
+        Poco::JSON::Array received;
+        for (const auto& p : r.parts()) received.add(p.part_number());
+        o.set("received", received);
+        std::ostringstream os;
+        o.stringify(os);
+        sendJson(resp, HTTPResponse::HTTP_OK, os.str());
+    }
+
+    void putUploadPart(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id,
+                       const std::string& upload_id, long n) {
+        // The part's exact length comes from the session, so a wrong
+        // Content-Length is refused before a byte is read, and the body can
+        // never run past its slot however it is encoded.
+        fileengine_rpc::GetUploadRequest gq;
+        fillAuth(gq.mutable_auth(), id);
+        gq.set_upload_id(upload_id);
+        auto s = grpc_->getUpload(gq);
+        if (!s.success()) return sendUploadError(resp, s);
+        if (n >= s.part_count()) {
+            return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"part number out of range"})");
+        }
+        const int64_t exact = (n + 1 < s.part_count()) ? s.part_size() : s.size() - n * s.part_size();
+        webdav::upload_body::Counter counter(cfg_.max_upload_bytes, declaredLength(req), exact);
+        StreamedBody body(req, counter);
+        if (body.verdict() != webdav::upload_body::Verdict::Done) return sendBodyVerdict(resp, body.verdict());
+        fileengine_rpc::AuthenticationContext auth;
+        fillAuth(&auth, id);
+        auto r = grpc_->uploadPart(auth, upload_id, static_cast<int32_t>(n), req.get("X-Part-SHA256", ""),
+                                   body.reader(), body.failed());
+        if (body.verdict() != webdav::upload_body::Verdict::Done) return sendBodyVerdict(resp, body.verdict());
+        if (!r.success()) return sendUploadError(resp, r);
+        resp.set("ETag", "\"" + r.sha256() + "\"");
+        sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
+    }
+
+    void completeUpload(HTTPServerRequest& req, HTTPServerResponse& resp, const AuthIdentity& id,
+                        const std::string& upload_id) {
+        fileengine_rpc::CompleteUploadRequest rq;
+        fillAuth(rq.mutable_auth(), id);
+        rq.set_upload_id(upload_id);
+        const std::string body = readBody(req);
+        if (!body.empty()) {
+            try {
+                Poco::JSON::Parser p;
+                auto b = p.parse(body).extract<Poco::JSON::Object::Ptr>();
+                if (b && b->has("replace")) rq.set_no_replace(!b->getValue<bool>("replace"));
+                if (b && b->has("ignore_if_match")) rq.set_ignore_if_match(b->getValue<bool>("ignore_if_match"));
+            } catch (...) {
+                return sendJson(resp, HTTPResponse::HTTP_BAD_REQUEST, R"({"error":"body must be a JSON object"})");
+            }
+        }
+        auto r = grpc_->completeUpload(rq);
+        if (!r.success()) return sendUploadError(resp, r);
+        Poco::JSON::Object o;
+        o.set("uid", r.file_uid());
+        o.set("version", r.version());
+        o.set("created", r.created());
+        o.set("reencoded", r.reencoded());
+        std::ostringstream os;
+        o.stringify(os);
+        sendJson(resp, HTTPResponse::HTTP_CREATED, os.str());
+    }
+
+    void abortUpload(HTTPServerResponse& resp, const AuthIdentity& id, const std::string& upload_id) {
+        fileengine_rpc::AbortUploadRequest rq;
+        fillAuth(rq.mutable_auth(), id);
+        rq.set_upload_id(upload_id);
+        auto r = grpc_->abortUpload(rq);
+        if (!r.success()) return sendUploadError(resp, r);
+        sendStatus(resp, HTTPResponse::HTTP_NO_CONTENT);
+    }
+
+    // What optional features this door offers, for clients to detect rather
+    // than guess (PROPOSAL_chunked_uploads.md §5). The per-session part size is
+    // the server's to choose at create; this only says the route exists and
+    // what one request may carry.
+    void capabilities(HTTPServerResponse& resp) {
+        Poco::JSON::Object uploads;
+        uploads.set("chunked", true);
+        uploads.set("max_single_put_bytes", static_cast<Poco::Int64>(cfg_.max_upload_bytes));
+        Poco::JSON::Object o;
+        o.set("uploads", uploads);
+        std::ostringstream os;
+        o.stringify(os);
+        sendJson(resp, HTTPResponse::HTTP_OK, os.str());
     }
 
     // Ends a response whose headers are already on the wire by RESETTING the

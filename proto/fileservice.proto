@@ -120,6 +120,20 @@ service FileService {
     // depending on the Redis stream, so no broker outage, outbox overflow or
     // lost node can lose one, and a consumer can replay core history from zero.
     rpc ListAccountabilityRecords(ListAccountabilityRecordsRequest) returns (ListAccountabilityRecordsResponse);
+
+    // Chunked, resumable uploads (PROPOSAL_chunked_uploads.md). A session is
+    // created with the file's total size, fed parts in any order, and
+    // committed once; nothing is visible to any reader before the commit.
+    // Sessions belong to their creator and tenant — every other caller gets
+    // NOT_FOUND. WRITE is checked at create and again at commit.
+    rpc CreateUpload(CreateUploadRequest) returns (UploadSessionResponse);
+    // First message: auth + upload_id + part_number (+ optional sha256), and
+    // possibly data; later messages: data only. The part's plaintext is sealed
+    // into v2 blocks as it arrives and is never held whole.
+    rpc UploadPart(stream UploadPartRequest) returns (UploadPartResponse);
+    rpc GetUpload(GetUploadRequest) returns (UploadSessionResponse);
+    rpc CompleteUpload(CompleteUploadRequest) returns (CompleteUploadResponse);
+    rpc AbortUpload(AbortUploadRequest) returns (AbortUploadResponse);
 }
 
 // Authentication context message - to be included in all requests
@@ -1049,4 +1063,112 @@ message ListAccountabilityRecordsResponse {
     // what lets a consumer tell "no new records" apart from "I am reading state
     // that has not caught up", which otherwise look identical.
     int64 head_seq = 5;
+}
+
+// ── Chunked uploads ─────────────────────────────────────────────────────────
+
+// Why a request failed, so a door can answer with the right status without
+// parsing error text. Mirrors fileengine::UploadError.
+enum UploadErrorCode {
+    UPLOAD_OK = 0;
+    UPLOAD_NOT_FOUND = 1;            // no such session for this caller
+    UPLOAD_BAD_REQUEST = 2;          // malformed, wrong part length, hash mismatch
+    UPLOAD_PERMISSION_DENIED = 3;
+    UPLOAD_TOO_LARGE = 4;            // over the per-file limit
+    UPLOAD_INFLIGHT_EXCEEDED = 5;    // the caller's open uploads would exceed their budget
+    UPLOAD_TOO_MANY_SESSIONS = 6;
+    UPLOAD_INSUFFICIENT_STORAGE = 7;
+    UPLOAD_CONFLICT = 8;             // parts missing, part in progress, wrong state
+    UPLOAD_HEAD_MOVED = 9;           // if_match no longer holds
+    UPLOAD_NAME_CLASH = 10;          // a same-named file exists and replace was false
+    UPLOAD_UNAVAILABLE = 11;
+    UPLOAD_INTERNAL = 12;
+}
+
+message CreateUploadRequest {
+    AuthenticationContext auth = 1;
+    // Exactly one of: file_uid (a new version of that file), or name (+
+    // parent_uid; "" = the root) for a new file, created at commit.
+    string file_uid = 2;
+    string parent_uid = 3;
+    string name = 4;
+    int64 size = 5;                  // total plaintext bytes, required
+    string sha256 = 6;               // optional whole-file hex, checked after commit
+    string if_match = 7;             // optional: the version the client last saw
+    int64 part_size = 8;             // optional request; the server decides
+    bool no_replace = 9;             // refuse (NAME_CLASH) instead of replace-on-name
+}
+
+message UploadPartInfo {
+    int32 part_number = 1;
+    int64 size = 2;
+    string sha256 = 3;
+}
+
+message UploadSessionResponse {
+    bool success = 1;
+    string error = 2;
+    UploadErrorCode code = 3;
+    string upload_id = 4;
+    string file_uid = 5;             // the uid the content is bound to
+    bool creates_file = 6;
+    int64 size = 7;
+    int64 part_size = 8;
+    int32 part_count = 9;
+    int32 block_size = 10;
+    int64 expires_at = 11;           // epoch seconds
+    string state = 12;               // open | committing
+    int64 bytes_received = 13;
+    repeated UploadPartInfo parts = 14;   // GetUpload only
+    string version = 15;             // the version id reserved at create
+}
+
+message UploadPartRequest {
+    AuthenticationContext auth = 1;  // first message only
+    string upload_id = 2;            // first message only
+    int32 part_number = 3;           // first message only
+    string sha256 = 4;               // first message only; optional
+    bytes data = 5;
+}
+
+message UploadPartResponse {
+    bool success = 1;
+    string error = 2;
+    UploadErrorCode code = 3;
+    int32 part_number = 4;
+    int64 size = 5;
+    string sha256 = 6;               // of the part's plaintext
+}
+
+message GetUploadRequest {
+    AuthenticationContext auth = 1;
+    string upload_id = 2;
+}
+
+message CompleteUploadRequest {
+    AuthenticationContext auth = 1;
+    string upload_id = 2;
+    bool no_replace = 3;             // a same-named file appeared: refuse instead of replacing
+    bool ignore_if_match = 4;        // commit even though if_match no longer holds
+}
+
+message CompleteUploadResponse {
+    bool success = 1;
+    string error = 2;
+    UploadErrorCode code = 3;
+    string file_uid = 4;
+    string version = 5;
+    bool created = 6;
+    bool reencoded = 7;
+}
+
+message AbortUploadRequest {
+    AuthenticationContext auth = 1;
+    string upload_id = 2;
+}
+
+message AbortUploadResponse {
+    bool success = 1;
+    string error = 2;
+    UploadErrorCode code = 3;
 }

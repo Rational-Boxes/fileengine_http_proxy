@@ -115,9 +115,28 @@ public:
     // Client-streaming upload: nextChunk(out) fills the next body chunk and
     // returns false when the body is exhausted. uid/auth are sent on the first
     // message (server reads them only from there).
+    //
+    // `cancelled`, when given, is asked once the body stops: true means the
+    // body FAILED (over its cap, shorter than declared, the client went away)
+    // rather than ended, and the call is CANCELLED instead of half-closed, so
+    // the core discards what it received. Half-closing a failed body is what
+    // used to commit a truncated upload as the file's current version.
     fileengine_rpc::PutFileResponse streamFileUpload(const std::string& uid,
                                       const fileengine_rpc::AuthenticationContext& auth,
-                                      const std::function<bool(std::string&)>& nextChunk);
+                                      const std::function<bool(std::string&)>& nextChunk,
+                                      const std::function<bool()>& cancelled = nullptr);
+
+    // Chunked, resumable uploads (PROPOSAL_chunked_uploads.md).
+    fileengine_rpc::UploadSessionResponse createUpload(const fileengine_rpc::CreateUploadRequest& request);
+    fileengine_rpc::UploadSessionResponse getUpload(const fileengine_rpc::GetUploadRequest& request);
+    fileengine_rpc::CompleteUploadResponse completeUpload(const fileengine_rpc::CompleteUploadRequest& request);
+    fileengine_rpc::AbortUploadResponse abortUpload(const fileengine_rpc::AbortUploadRequest& request);
+    // One part, streamed: same contract as streamFileUpload.
+    fileengine_rpc::UploadPartResponse uploadPart(const fileengine_rpc::AuthenticationContext& auth,
+                                                  const std::string& upload_id, int32_t part_number,
+                                                  const std::string& sha256,
+                                                  const std::function<bool(std::string&)>& nextChunk,
+                                                  const std::function<bool()>& cancelled = nullptr);
 
 private:
     std::unique_ptr<fileengine_rpc::FileService::Stub> stub_;

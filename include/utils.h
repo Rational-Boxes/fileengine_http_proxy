@@ -121,6 +121,9 @@ int httpStatusForCoreError(const std::string& err);
  * no test of the upload path would notice.
  */
 bool isStreamingUploadPath(const std::string& method, const std::string& path);
+// PUT /v1/uploads/{id}/parts/{n}: the id and a non-negative decimal part
+// number (no sign, no junk, no overflow). PROPOSAL_chunked_uploads.md §3.
+bool parseUploadPartPath(const std::string& path, std::string& id, long& n);
 
 // Logging utilities
 void logMessage(const std::string& level, const std::string& message);
